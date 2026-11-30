@@ -34,7 +34,9 @@ jobs:
       - name: Run scanner
         env:
           NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
-        run: python scanner.py --days 5 --notify
+        run: |
+          mkdir -p state
+          python scanner.py --days 5 --notify
 
       - name: Save alert memory
         if: always()
