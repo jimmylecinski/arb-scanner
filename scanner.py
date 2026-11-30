@@ -36,7 +36,7 @@ from difflib import SequenceMatcher
 
 # ---------------------------------------------------------------- settings
 MAX_DAYS = 5                  # only markets that settle within this many days
-MIN_PROFIT_PCT = 1.0          # only report arbs returning at least this % after fees
+MIN_PROFIT_PCT = 2.0         # only report arbs returning at least this % after fees
 SUSPICIOUS_PCT = 15.0         # real arbs are small; above this is almost always a mismatch / stale price
 KALSHI_FEE_COEF = 0.07        # Kalshi taker fee = ceil(0.07 * contracts * P * (1-P)) to the cent
 EXTRA_FEE_PER_CONTRACT = 0.01 # Robinhood charges about $0.01/contract; set 0 if trading on Kalshi directly
@@ -109,14 +109,21 @@ def days_until(iso):
         return None
 
 
-def row(kind, name, strategy, cost, payout, days, size, link, extra=""):
+KALSHI_NAME = "Kalshi/Robinhood"   # Kalshi contracts can be bought on Kalshi or in Robinhood
+
+
+def row(kind, name, legs, cost, payout, days, size, link, extra=""):
+    """legs = list of (platform, what to buy), e.g. [("Kalshi/Robinhood", "YES Minnesota @0.30")]"""
     profit = payout - cost
     pct = profit / cost * 100
     verdict = "SUSPICIOUS - likely mismatch or stale price" if pct > SUSPICIOUS_PCT else "looks real - verify live"
     if extra:
         verdict += f" ({extra})"
+    platforms = " + ".join(dict.fromkeys(p for p, _ in legs))
+    strategy = "  +  ".join(f"BUY on {p}: {what}" for p, what in legs)
+    key = name + "|" + "|".join(f"{p}:{re.sub(r' @[0-9.]+', '', w)}" for p, w in legs)
     return {
-        "type": kind, "verdict": verdict, "market": name, "strategy": strategy,
+        "type": kind, "platforms": platforms, "verdict": verdict, "market": name, "strategy": strategy, "key": key,
         "cost_after_fees": round(cost, 4), "payout": payout, "profit_pct": round(pct, 2),
         "days_to_settle": round(days, 1) if days else "",
         "size_available": size if size not in (None, 0) else "unknown",
@@ -211,7 +218,7 @@ def scan_bundles(kmarkets, max_days):
             except Exception:
                 continue
             days = max((days_until(m.get("close_time")) or 0) for m in ms)
-            found.append(row("bundle", ev.get("title", et), f"{strat} ({len(ms)} outcomes)", cost, payout,
+            found.append(row("bundle", ev.get("title", et), [(KALSHI_NAME, f"{strat} ({len(ms)} outcomes)")], cost, payout,
                              days, round(size) if size else None,
                              f"https://kalshi.com/markets/{ev.get('series_ticker', '').lower()}"))
     return found
@@ -262,13 +269,15 @@ def scan_games(kmarkets, poly):
             if ok_price(ky) and pa[other]:
                 cost = kalshi_cost(ky) + poly_cost(pa[other])
                 if (1 - cost) / cost * 100 >= MIN_PROFIT_PCT:
-                    found.append(row("game", name, f"Kalshi YES {team} @{ky:.2f} + Polymarket {other} @{pa[other]:.3f}",
+                    found.append(row("game", name, [(KALSHI_NAME, f"YES {team} wins @{ky:.2f}"),
+                                                    ("Polymarket", f"{other} @{pa[other]:.3f}")],
                                      cost, 1.0, days, round(num(k.get("yes_ask_size_fp"))), poly_link(p), note))
             # Kalshi NO team + Polymarket same team
             if ok_price(kn) and pa[team]:
                 cost = kalshi_cost(kn) + poly_cost(pa[team])
                 if (1 - cost) / cost * 100 >= MIN_PROFIT_PCT:
-                    found.append(row("game", name, f"Kalshi NO {team} @{kn:.2f} + Polymarket {team} @{pa[team]:.3f}",
+                    found.append(row("game", name, [(KALSHI_NAME, f"NO on {team} wins @{kn:.2f}"),
+                                                    ("Polymarket", f"{team} @{pa[team]:.3f}")],
                                      cost, 1.0, days, round(num(k.get("no_ask_size_fp"))), poly_link(p), note))
     return found
 
@@ -334,17 +343,28 @@ def scan_other(kmarkets, poly):
             continue
         p, ya, na = best
         days = days_until(m.get("close_time"))
-        for label, kp, pp in (("Kalshi YES + Polymarket NO", ky, na), ("Kalshi NO + Polymarket YES", kn, ya)):
+        for ks, ps, kp, pp in (("YES", "NO", ky, na), ("NO", "YES", kn, ya)):
             cost = kalshi_cost(kp) + poly_cost(pp)
             if (1 - cost) / cost * 100 >= MIN_PROFIT_PCT:
-                found.append(row("other", f"K: {title}  |  P: {p.get('question')}", label, cost, 1.0, days,
+                legs = [(KALSHI_NAME, f"{ks} @{kp:.2f}"), ("Polymarket", f"{ps} @{pp:.3f}")]
+                found.append(row("other", f"K: {title}  |  P: {p.get('question')}", legs, cost, 1.0, days,
                                  None, poly_link(p), f"title match {best_s:.2f} - compare rules"))
     return found
 
 
 # ---------------------------------------------------------------- alerts
 def alert_key(r):
-    return f"{r['market']}|{r['strategy'].split(' @')[0]}"
+    return r["key"]
+
+
+def alert_text(r):
+    """(title, body) for a phone notification."""
+    title = f"{r['profit_pct']}% arb on {r['platforms']}"
+    body = (f"{r['market']}\n"
+            + "\n".join(f"- {leg}" for leg in r["strategy"].split("  +  ")) + "\n"
+            f"Cost ${r['cost_after_fees']} -> pays ${r['payout']} | settles in {r['days_to_settle']}d | "
+            f"size {r['size_available']}\n{r['verdict']}")
+    return title, body
 
 
 def notify(rows):
@@ -361,12 +381,9 @@ def notify(rows):
     seen = {k: t for k, t in seen.items() if now - t < 6 * 3600}   # re-alert after 6 hours
     new = [r for r in rows if alert_key(r) not in seen and not r["verdict"].startswith("SUSPICIOUS")]
     for r in new[:5]:
-        body = (f"{r['profit_pct']}% | {r['market']}\n{r['strategy']}\n"
-                f"Cost ${r['cost_after_fees']} -> pays ${r['payout']} | settles in {r['days_to_settle']}d | "
-                f"size {r['size_available']}\n{r['verdict']}")
+        title, body = alert_text(r)
         req = urllib.request.Request(f"https://ntfy.sh/{topic}", data=body.encode("utf-8"), method="POST",
-                                     headers={"Title": f"Arb found: {r['profit_pct']}% ({r['type']})",
-                                              "Tags": "moneybag", "Click": r["link"]})
+                                     headers={"Title": title, "Tags": "moneybag", "Click": r["link"]})
         try:
             urllib.request.urlopen(req, timeout=15).read()
         except Exception as e:
@@ -408,7 +425,7 @@ def main():
 
     print(f"\n=== {len(rows)} possible arb(s) at {MIN_PROFIT_PCT}%+ after fees ===")
     for r in rows[:20]:
-        print(f"  [{r['type']}] {r['profit_pct']}% | {r['market']}\n      {r['strategy']} | cost {r['cost_after_fees']}"
+        print(f"  [{r['platforms']}] {r['profit_pct']}% | {r['market']}\n      {r['strategy']} | cost {r['cost_after_fees']}"
               f" -> {r['payout']} | {r['days_to_settle']}d | size {r['size_available']} | {r['verdict']}")
     if rows:
         print(f"\n  Saved -> {save(rows)}")
