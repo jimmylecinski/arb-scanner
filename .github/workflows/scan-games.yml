@@ -2,7 +2,7 @@ name: Games scan (every 10 min)
 
 on:
   schedule:
-    - cron: "*/10 * * * *"   # games only: Kalshi/Robinhood, Polymarket, Crypto.com (~1 min per run)
+    - cron: "3,13,23,33,43,53 * * * *"   # games only: Kalshi/Robinhood, Polymarket, Crypto.com (~1 min per run)
   workflow_dispatch:
 
 permissions:

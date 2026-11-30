@@ -2,7 +2,7 @@ name: Full scan (hourly)
 
 on:
   schedule:
-    - cron: "7 * * * *"      # every hour at :07 - all markets: games, bundles, other yes/no
+    - cron: "37 * * * *"    # every hour at :07 - all markets: games, bundles, other yes/no
   workflow_dispatch:
 
 permissions:
