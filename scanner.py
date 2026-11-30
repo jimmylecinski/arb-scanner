@@ -146,7 +146,7 @@ def fetch_poly(max_days):
     end = (now + timedelta(days=max_days + 1)).strftime("%Y-%m-%dT%H:%M:%SZ")
     start = now.strftime("%Y-%m-%dT%H:%M:%SZ")
     out, cursor = [], None
-    for _ in range(400):  # up to 40,000 markets
+    for _ in range(1000):  # up to 100,000 markets
         p = {"closed": "false", "limit": 100, "end_date_min": start, "end_date_max": end}
         if cursor:
             p["after_cursor"] = cursor
