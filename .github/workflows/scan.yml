@@ -1,8 +1,7 @@
 name: Full scan (hourly)
 
+# Started once an hour by the games scan (which the outside timer starts). All markets.
 on:
-  schedule:
-    - cron: "37 * * * *"    # every hour at :07 - all markets: games, bundles, other yes/no
   workflow_dispatch:
 
 permissions:

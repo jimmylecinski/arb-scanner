@@ -1,12 +1,18 @@
 name: Games scan (every 10 min)
 
+# Started every 10 minutes by the outside timer (cron-job.org) - see TIMER_SETUP.md.
+# In the first 10 minutes of each hour it also starts the full scan, so only ONE timer is needed.
 on:
-  schedule:
-    - cron: "3,13,23,33,43,53 * * * *"   # games only: Kalshi/Robinhood, Polymarket, Crypto.com (~1 min per run)
   workflow_dispatch:
+    inputs:
+      run_full:
+        description: "Also start the full scan now"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
+  actions: write      # lets this workflow start the full scan
 
 concurrency:
   group: arb-games
@@ -18,6 +24,17 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
+
+      - name: Start the hourly full scan (first run of each hour)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ "$(date -u +%M)" -lt 10 ] || [ "${{ inputs.run_full }}" = "true" ]; then
+            gh workflow run scan.yml --repo "${{ github.repository }}" --ref main && echo "Full scan started"
+          else
+            echo "Not the top of the hour - skipping full scan"
+          fi
+
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
