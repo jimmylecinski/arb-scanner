@@ -41,7 +41,16 @@ It checks three kinds of arb:
 
 Results are saved as CSV files (they open in Excel) in the `results` folder.
 
-**Automatic scans:** GitHub runs `.github/workflows/scan.yml` every 15 minutes in the cloud, so your laptop can be off. New finds go to your phone through the ntfy app. The same arb is only re-sent after 6 hours, and anything marked SUSPICIOUS is never sent.
+**Platforms checked:** Kalshi/Robinhood, Polymarket, Crypto.com, and (4 times a day) Novig and ProphetX through The Odds API.
+
+**Automatic scans** run in the cloud on GitHub, so your laptop can be off:
+| workflow | how often | what it checks |
+|---|---|---|
+| `scan-games.yml` | every 10 min | games on Kalshi/Robinhood, Polymarket and Crypto.com (about 30 seconds) |
+| `scan.yml` | every hour | everything: games, bundles, other yes/no markets (about 8 minutes) |
+| `scan-novig.yml` | 4 times a day | games, plus Novig and ProphetX (needs the `ODDS_API_KEY` secret; uses 4 of your 500 free monthly credits per run) |
+
+New finds go to your phone through the ntfy app. The same arb is only re-sent after 6 hours, and anything marked SUSPICIOUS is never sent.
 Your ntfy channel name is stored only as a GitHub secret called `NTFY_TOPIC`. **Never put it in a file in this repo**, because the repo is public.
 
 **How to read a row:**

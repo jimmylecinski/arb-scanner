@@ -1,15 +1,15 @@
-name: Arb scan
+name: Full scan (hourly)
 
 on:
   schedule:
-    - cron: "*/15 * * * *"   # every 15 minutes (GitHub may start it a few minutes late)
-  workflow_dispatch:          # lets you press "Run workflow" by hand
+    - cron: "7 * * * *"      # every hour at :07 - all markets: games, bundles, other yes/no
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: arb-scan
+  group: arb-full
   cancel-in-progress: false
 
 jobs:
@@ -18,26 +18,21 @@ jobs:
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
-
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-
-      # remembers which arbs were already sent, so your phone isn't spammed
       - name: Restore alert memory
         uses: actions/cache/restore@v4
         with:
           path: state
           key: seen-${{ github.run_id }}
           restore-keys: seen-
-
       - name: Run scanner
         env:
           NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
         run: |
           mkdir -p state
           python scanner.py --days 5 --notify
-
       - name: Save alert memory
         if: always()
         uses: actions/cache/save@v4

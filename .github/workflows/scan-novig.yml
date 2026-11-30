@@ -1,0 +1,44 @@
+name: Novig + ProphetX scan (4x daily)
+
+# Uses The Odds API free plan: 500 credits/month. 4 sports x 4 runs/day x 31 days = 496.
+# Manual runs also spend 4 credits each.
+on:
+  schedule:
+    - cron: "30 0,2,16,22 * * *"   # 10:30am, 4:30pm, 6:30pm, 8:30pm Chicago time (winter)
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: arb-novig
+  cancel-in-progress: false
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Restore alert memory
+        uses: actions/cache/restore@v4
+        with:
+          path: state
+          key: seen-${{ github.run_id }}
+          restore-keys: seen-
+      - name: Run scanner
+        env:
+          NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
+          ODDS_API_KEY: ${{ secrets.ODDS_API_KEY }}
+        run: |
+          mkdir -p state
+          python scanner.py --days 5 --games-only --novig --notify
+      - name: Save alert memory
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: state
+          key: seen-${{ github.run_id }}

@@ -6,19 +6,20 @@ Looks only at markets that settle soon (default: within 5 days).
 1. BUNDLE arbs on Kalshi (also what Robinhood shows for Kalshi-routed contracts):
    In a "pick one winner" event, exactly one outcome pays $1. If the YES asks of all
    outcomes add up to less than $1 after fees, buying one of each locks in a profit.
-   (Or buy NO on all N outcomes, which pays N-1 dollars.)
 
-2. GAME arbs, Kalshi vs Polymarket (NBA, NFL, NHL, MLB, college):
-   Matched by league + date + team codes, which is reliable.
-   Kalshi "Team A wins" YES + Polymarket "Team B" < $1  ->  one of them pays $1.
+2. GAME arbs across platforms (NBA, NFL, NHL, MLB, WNBA, college):
+   Kalshi/Robinhood, Polymarket, Crypto.com, and (with --novig) Novig + ProphetX.
+   Games are matched by league + date + team codes/names.
+   "Team A wins" on one platform + "Team B wins" on another < $1  ->  one of them pays $1.
 
 3. OTHER yes/no markets, Kalshi vs Polymarket, matched by title (less reliable:
    ALWAYS compare the rules on both sites).
 
-Run:   python scanner.py              (5-day window)
-       python scanner.py --days 2     (2-day window)
-       python scanner.py --notify     (also send new finds to your phone via ntfy)
-Phone alerts need the NTFY_TOPIC environment variable set to your private channel name.
+Run:   python scanner.py                  full scan (about 8 min)
+       python scanner.py --games-only     games only (about 1 min)
+       python scanner.py --novig          also check Novig + ProphetX (uses Odds API credits)
+       python scanner.py --notify         send new finds to your phone via ntfy
+Env vars: NTFY_TOPIC (phone alerts), ODDS_API_KEY (for --novig).
 """
 
 import argparse
@@ -36,27 +37,39 @@ from difflib import SequenceMatcher
 
 # ---------------------------------------------------------------- settings
 MAX_DAYS = 5                  # only markets that settle within this many days
-MIN_PROFIT_PCT = 2.0         # only report arbs returning at least this % after fees
+MIN_PROFIT_PCT = 2.0          # only report arbs returning at least this % after fees
 SUSPICIOUS_PCT = 15.0         # real arbs are small; above this is almost always a mismatch / stale price
 KALSHI_FEE_COEF = 0.07        # Kalshi taker fee = ceil(0.07 * contracts * P * (1-P)) to the cent
 EXTRA_FEE_PER_CONTRACT = 0.01 # Robinhood charges about $0.01/contract; set 0 if trading on Kalshi directly
 POLY_FEE_PCT = 1.0            # cushion for Polymarket fees/slippage (% of cost); verify for Polymarket US
+CRYPTO_FEE_PER_CONTRACT = 0.02  # Crypto.com fee estimate per $1 contract; verify in the app
+NOVIG_FEE_PCT = 1.0           # cushion for Novig (% of cost); Novig advertises no commission
+PROPHETX_FEE_PCT = 2.0        # cushion for ProphetX commission (% of cost); verify in the app
 MIN_BID_SUM = 0.85            # bundle check: YES bids must sum to at least this (outcome list complete)
 MATCH_THRESHOLD = 0.62        # title matching strictness for non-game markets (0-1)
+ODDS_API_SPORTS = ["basketball_nba", "americanfootball_nfl", "icehockey_nhl", "basketball_ncaab"]
 # --------------------------------------------------------------------------
 
 KALSHI = "https://api.elections.kalshi.com/trade-api/v2"
 GAMMA = "https://gamma-api.polymarket.com"
+CRYPTO = "https://data-api.crypto.com/api/v1/predictions"
+ODDS = "https://api.the-odds-api.com/v4"
 HERE = os.path.dirname(os.path.abspath(__file__))
 OUT = os.path.join(HERE, "results")
 STATE = os.path.join(HERE, "state", "seen.json")
 
-# Polymarket slug prefix -> Kalshi game series
-LEAGUES = {
-    "nba": "KXNBAGAME", "nfl": "KXNFLGAME", "nhl": "KXNHLGAME", "mlb": "KXMLBGAME",
-    "cbb": "KXNCAAMBGAME", "cfb": "KXNCAAFGAME", "wnba": "KXWNBAGAME",
-}
-TIE_RISK = {"nfl", "cfb"}     # leagues where a tie/void could break the hedge; read both rule pages
+# one name per league, and what each platform calls it
+KALSHI_SERIES = {"nba": "KXNBAGAME", "nfl": "KXNFLGAME", "nhl": "KXNHLGAME", "mlb": "KXMLBGAME",
+                 "cbb": "KXNCAAMBGAME", "cfb": "KXNCAAFGAME", "wnba": "KXWNBAGAME"}
+SERIES_LEAGUE = {v: k for k, v in KALSHI_SERIES.items()}
+CRYPTO_KINDS = {"NBA": "nba", "NFL": "nfl", "NHL": "nhl", "MLB": "mlb", "CBB": "cbb", "CFB": "cfb", "WNBA": "wnba"}
+ODDS_LEAGUE = {"basketball_nba": "nba", "americanfootball_nfl": "nfl", "icehockey_nhl": "nhl",
+               "baseball_mlb": "mlb", "basketball_ncaab": "cbb", "americanfootball_ncaaf": "cfb",
+               "basketball_wnba": "wnba"}
+TIE_RISK = {"nfl", "cfb"}     # a tie/void could break the hedge; read both rule pages
+ABBR_ALIAS = {"WSH": "WAS", "GS": "GSW", "NY": "NYK", "SA": "SAS", "NO": "NOP", "PHO": "PHX",
+              "UTAH": "UTA", "TB": "TBL", "NJ": "NJD", "LV": "VGK", "SJ": "SJS", "KC": "KAN"}
+KALSHI_NAME = "Kalshi/Robinhood"   # Kalshi contracts can be bought on Kalshi or in Robinhood
 
 try:
     sys.stdout.reconfigure(encoding="utf-8")
@@ -64,14 +77,20 @@ except Exception:
     pass
 
 
-def get_json(url, params=None, retries=4):
+# ---------------------------------------------------------------- helpers
+def get_json(url, params=None, retries=4, want_headers=False):
     if params:
         url += "?" + urllib.parse.urlencode(params)
-    req = urllib.request.Request(url, headers={"User-Agent": "arb-scanner/2.0", "Accept": "application/json"})
+    req = urllib.request.Request(url, headers={"User-Agent": "arb-scanner/3.0", "Accept": "application/json"})
     for attempt in range(retries):
         try:
             with urllib.request.urlopen(req, timeout=30) as r:
-                return json.loads(r.read().decode("utf-8"))
+                data = json.loads(r.read().decode("utf-8"))
+                return (data, dict(r.headers)) if want_headers else data
+        except urllib.error.HTTPError as e:
+            if e.code in (401, 403, 404, 422) or attempt == retries - 1:
+                raise
+            time.sleep(2 * (attempt + 1))
         except Exception:
             if attempt == retries - 1:
                 raise
@@ -99,17 +118,29 @@ def poly_cost(price):
     return price * (1 + POLY_FEE_PCT / 100)
 
 
-def days_until(iso):
+def parse_time(iso):
     try:
         t = datetime.fromisoformat(str(iso).replace("Z", "+00:00").replace(" ", "T"))
-        if t.tzinfo is None:
-            t = t.replace(tzinfo=timezone.utc)
-        return max((t - datetime.now(timezone.utc)).total_seconds() / 86400, 0.01)
+        return t if t.tzinfo else t.replace(tzinfo=timezone.utc)
     except Exception:
         return None
 
 
-KALSHI_NAME = "Kalshi/Robinhood"   # Kalshi contracts can be bought on Kalshi or in Robinhood
+def days_until(iso):
+    t = parse_time(iso)
+    if not t:
+        return None
+    return max((t - datetime.now(timezone.utc)).total_seconds() / 86400, 0.01)
+
+
+def us_date(iso):
+    """Calendar date of a UTC timestamp in US Eastern time (approximate, UTC-5)."""
+    t = parse_time(iso)
+    return (t - timedelta(hours=5)).date() if t else None
+
+
+def norm(s):
+    return " ".join(re.findall(r"[a-z0-9]+", (s or "").lower().replace("&", " and ")))
 
 
 def row(kind, name, legs, cost, payout, days, size, link, extra=""):
@@ -131,30 +162,37 @@ def row(kind, name, legs, cost, payout, days, size, link, extra=""):
     }
 
 
-# ---------------------------------------------------------------- data
-def fetch_kalshi(max_days):
+# ---------------------------------------------------------------- fetch: Kalshi
+def fetch_kalshi(max_days, series=None):
     max_ts = int(time.time() + max_days * 86400)
-    out, cursor = [], None
-    while True:
-        p = {"status": "open", "limit": 1000, "mve_filter": "exclude", "max_close_ts": max_ts}
-        if cursor:
-            p["cursor"] = cursor
-        d = get_json(f"{KALSHI}/markets", p)
-        out.extend(d.get("markets", []))
-        cursor = d.get("cursor")
-        if not cursor or not d.get("markets"):
-            break
-        time.sleep(0.1)
+    out = []
+    for s in (series or [None]):
+        cursor = None
+        while True:
+            p = {"status": "open", "limit": 1000, "mve_filter": "exclude", "max_close_ts": max_ts}
+            if s:
+                p["series_ticker"] = s
+            if cursor:
+                p["cursor"] = cursor
+            d = get_json(f"{KALSHI}/markets", p)
+            out.extend(d.get("markets", []))
+            cursor = d.get("cursor")
+            if not cursor or not d.get("markets"):
+                break
+            time.sleep(0.1)
     return out
 
 
-def fetch_poly(max_days):
+# ---------------------------------------------------------------- fetch: Polymarket
+def fetch_poly(max_days, games_only=False):
     now = datetime.now(timezone.utc)
     end = (now + timedelta(days=max_days + 1)).strftime("%Y-%m-%dT%H:%M:%SZ")
     start = now.strftime("%Y-%m-%dT%H:%M:%SZ")
     out, cursor = [], None
     for _ in range(1000):  # up to 100,000 markets
         p = {"closed": "false", "limit": 100, "end_date_min": start, "end_date_max": end}
+        if games_only:
+            p["sports_market_types"] = "moneyline"
         if cursor:
             p["after_cursor"] = cursor
         d = get_json(f"{GAMMA}/markets/keyset", p)
@@ -180,14 +218,250 @@ def poly_link(m):
     return f"https://polymarket.com/event/{ev.get('slug') or m.get('slug', '')}"
 
 
-# ---------------------------------------------------------------- 1. bundles
-def scan_bundles(kmarkets, max_days):
+# ---------------------------------------------------------------- fetch: Crypto.com
+def fetch_crypto(max_days):
+    games = []
+    limit_date = datetime.now(timezone.utc) + timedelta(days=max_days)
+    for kind, league in CRYPTO_KINDS.items():
+        cursor = None
+        for _ in range(40):
+            p = {"kind": kind, "limit": 100}
+            if cursor:
+                p["cursor"] = cursor
+            try:
+                d = get_json(f"{CRYPTO}/events", p)
+            except Exception as e:
+                print(f"  Crypto.com {kind}: {e}")
+                break
+            for e in d.get("data", []):
+                if e.get("type") != "match" or e.get("status") != "active":
+                    continue
+                t = parse_time(e.get("event_date"))
+                if not t or t > limit_date or t < datetime.now(timezone.utc) - timedelta(hours=6):
+                    continue
+                g = crypto_game(e, league)
+                if g:
+                    games.append(g)
+            pg = d.get("pagination") or {}
+            cursor = pg.get("next_cursor")
+            if not pg.get("has_more") or not cursor:
+                break
+            time.sleep(0.1)
+    return games
+
+
+# ---------------------------------------------------------------- games: one shape for every platform
+# A game = {"platform", "league", "date", "title", "link", "days", "teams": [team, team]}
+# A team = {"abbr", "names": set, "cost": $ to win $1 if this team wins (after fees), "buy": text, "size"}
+
+def team(abbr, names, cost, buy, size=None):
+    abbr = (abbr or "").upper()
+    return {"abbr": ABBR_ALIAS.get(abbr, abbr), "names": {norm(n) for n in names if n}, "cost": cost,
+            "buy": buy, "size": size}
+
+
+def kalshi_games(kmarkets):
+    by_event = {}
+    for m in kmarkets:
+        series, _, rest = m["event_ticker"].partition("-")
+        if series in SERIES_LEAGUE:
+            by_event.setdefault(m["event_ticker"], []).append(m)
+    games = []
+    for et, ms in by_event.items():
+        if len(ms) != 2:
+            continue
+        series, _, rest = et.partition("-")
+        mm = re.match(r"(\d{2}[A-Z]{3}\d{2})", rest)
+        if not mm:
+            continue
+        try:
+            date = datetime.strptime(mm.group(1).title(), "%y%b%d").date()
+        except ValueError:
+            continue
+        teams = []
+        for i, m in enumerate(ms):
+            other = ms[1 - i]
+            code = m["ticker"].rsplit("-", 1)[-1]
+            name = m.get("yes_sub_title") or ""
+            opts = []
+            y, n = num(m.get("yes_ask_dollars")), num(other.get("no_ask_dollars"))
+            if ok_price(y):
+                opts.append((kalshi_cost(y), f"YES '{name} wins' @{y:.2f}", num(m.get("yes_ask_size_fp"))))
+            if ok_price(n):
+                oname = other.get("yes_sub_title") or ""
+                opts.append((kalshi_cost(n), f"NO on '{oname} wins' @{n:.2f}", num(other.get("no_ask_size_fp"))))
+            if not opts:
+                teams = []
+                break
+            cost, buy, size = min(opts)
+            teams.append(team(code, [name], cost, buy, round(size) if size else None))
+        if len(teams) == 2:
+            games.append({"platform": KALSHI_NAME, "league": SERIES_LEAGUE[series], "date": date,
+                          "title": " vs. ".join(m.get("yes_sub_title") or "?" for m in ms),
+                          "days": days_until(ms[0].get("close_time")),
+                          "link": f"https://kalshi.com/markets/{series.lower()}", "teams": teams})
+    return games
+
+
+def poly_games(poly):
+    games = []
+    for p in poly:
+        mm = re.match(r"([a-z]+)-([a-z0-9]+)-([a-z0-9]+)-(\d{4}-\d{2}-\d{2})$", p.get("slug", ""))
+        if not mm or mm.group(1) not in KALSHI_SERIES:
+            continue
+        outs = json.loads(p.get("outcomes") or "[]")
+        if len(outs) != 2:
+            continue
+        a0, a1 = poly_prices(p)
+        if not (a0 and a1):
+            continue
+        teams = [team(mm.group(2), [outs[0]], poly_cost(a0), f"'{outs[0]}' @{a0:.3f}"),
+                 team(mm.group(3), [outs[1]], poly_cost(a1), f"'{outs[1]}' @{a1:.3f}")]
+        games.append({"platform": "Polymarket", "league": mm.group(1),
+                      "date": datetime.strptime(mm.group(4), "%Y-%m-%d").date(),
+                      "title": p.get("question", ""), "days": days_until(p.get("endDate")),
+                      "link": poly_link(p), "teams": teams})
+    return games
+
+
+def crypto_game(e, league):
+    ml = [c for c in e.get("contracts", []) if c.get("status") == "active"
+          and (c.get("market_type") or {}).get("name") == "moneyline"
+          and (c.get("market_type") or {}).get("period") == "full"]
+    if len(ml) != 2:
+        return None
+    teams = []
+    for i, c in enumerate(ml):
+        other = ml[1 - i]
+        t = c.get("team") or {}
+        opts = []
+        y, n = num(c.get("yes")), num(other.get("no"))
+        if ok_price(y):
+            opts.append((y + CRYPTO_FEE_PER_CONTRACT, f"YES '{c.get('title')}' @{y:.2f}"))
+        if ok_price(n):
+            opts.append((n + CRYPTO_FEE_PER_CONTRACT, f"NO on '{other.get('title')}' @{n:.2f}"))
+        if not opts:
+            return None
+        cost, buy = min(opts)
+        names = [c.get("title"), t.get("name"), f"{t.get('city', '')} {t.get('name', '')}".strip()]
+        teams.append(team(t.get("abbrev"), names, cost, buy))
+    return {"platform": "Crypto.com", "league": league, "date": us_date(e.get("event_date")),
+            "title": e.get("title", ""), "days": days_until(e.get("event_date")),
+            "link": "https://crypto.com/prediction", "teams": teams}
+
+
+def fetch_odds_api(max_days):
+    """Novig + ProphetX game prices through The Odds API (costs 1 credit per sport)."""
+    key = os.environ.get("ODDS_API_KEY", "").strip()
+    if not key:
+        print("  ODDS_API_KEY not set - skipping Novig/ProphetX")
+        return []
+    games, limit = [], datetime.now(timezone.utc) + timedelta(days=max_days)
+    for sport in ODDS_API_SPORTS:
+        try:
+            data, hdr = get_json(f"{ODDS}/sports/{sport}/odds", {
+                "apiKey": key, "bookmakers": "novig,prophetx", "markets": "h2h", "oddsFormat": "decimal"},
+                retries=2, want_headers=True)
+        except Exception as e:
+            print(f"  Odds API {sport}: {e}")
+            continue
+        left = {k.lower(): v for k, v in hdr.items()}.get("x-requests-remaining", "?")
+        print(f"  Odds API {sport}: {len(data)} games (credits left this month: {left})")
+        for ev in data:
+            t = parse_time(ev.get("commence_time"))
+            if not t or t > limit:
+                continue
+            for bk in ev.get("bookmakers", []):
+                plat = {"novig": "Novig", "prophetx": "ProphetX"}.get(bk.get("key"))
+                fee = NOVIG_FEE_PCT if plat == "Novig" else PROPHETX_FEE_PCT
+                h2h = next((m for m in bk.get("markets", []) if m.get("key") == "h2h"), None)
+                if not plat or not h2h or len(h2h.get("outcomes", [])) != 2:
+                    continue
+                teams = []
+                for o in h2h["outcomes"]:
+                    dec = num(o.get("price"))
+                    if dec <= 1:
+                        break
+                    price = 1 / dec
+                    teams.append(team("", [o.get("name")], price * (1 + fee / 100),
+                                      f"'{o.get('name')}' @{dec:.2f} odds (={price:.3f})"))
+                if len(teams) == 2:
+                    games.append({"platform": plat, "league": ODDS_LEAGUE[sport], "date": us_date(ev["commence_time"]),
+                                  "title": f"{ev.get('away_team')} @ {ev.get('home_team')}",
+                                  "days": days_until(ev.get("commence_time")),
+                                  "link": "https://novig.us" if plat == "Novig" else "https://www.prophetx.co",
+                                  "teams": teams})
+    return games
+
+
+DIFFERENT_SCHOOL = set("state st a and m tech southern northern eastern western central north south east west "
+                       "oh fl international christian poly university college ul".split())
+
+
+def same_team(a, b):
+    if a["abbr"] and b["abbr"] and a["abbr"] == b["abbr"]:
+        return True
+    for x in a["names"]:
+        for y in b["names"]:
+            if not x or not y:
+                continue
+            if x == y:
+                return True
+            wx, wy = set(x.split()), set(y.split())
+            # "Kansas" must not match "Kansas State", "Miami" must not match "Miami (OH)" etc.
+            if (wx ^ wy) & DIFFERENT_SCHOOL:
+                continue
+            if (wx <= wy or wy <= wx) and min(len(x), len(y)) >= 4:
+                return True
+            if min(len(x), len(y)) >= 5 and (x.startswith(y) or y.startswith(x)):
+                return True
+    return False
+
+
+def pair_teams(g1, g2):
+    """Return [(team in g1, same team in g2), ...] or None if the games don't match."""
+    a, b = g1["teams"], g2["teams"]
+    if same_team(a[0], b[0]) and same_team(a[1], b[1]) and not same_team(a[0], b[1]):
+        return [(a[0], b[0]), (a[1], b[1])]
+    if same_team(a[0], b[1]) and same_team(a[1], b[0]) and not same_team(a[0], b[0]):
+        return [(a[0], b[1]), (a[1], b[0])]
+    return None
+
+
+def scan_games(games):
+    found = []
+    for i, g1 in enumerate(games):
+        for g2 in games[i + 1:]:
+            if g1["platform"] == g2["platform"] or g1["league"] != g2["league"]:
+                continue
+            if not g1["date"] or not g2["date"] or abs((g1["date"] - g2["date"]).days) > 1:
+                continue
+            pairs = pair_teams(g1, g2)
+            if not pairs:
+                continue
+            (x1, x2), (y1, y2) = pairs      # x = team X on each platform, y = team Y
+            name = f"{g1['title']}  [{g1['league'].upper()}]"
+            note = "tie/void rules matter" if g1["league"] in TIE_RISK else ""
+            days = g1["days"] or g2["days"]
+            for (ta, ga), (tb, gb) in (((x1, g1), (y2, g2)), ((y1, g1), (x2, g2))):
+                cost = ta["cost"] + tb["cost"]
+                if (1 - cost) / cost * 100 < MIN_PROFIT_PCT:
+                    continue
+                size = min(s for s in (ta["size"], tb["size"]) if s) if (ta["size"] or tb["size"]) else None
+                legs = [(ga["platform"], ta["buy"]), (gb["platform"], tb["buy"])]
+                link = next((g["link"] for g in (ga, gb) if g["platform"] != KALSHI_NAME), ga["link"])
+                found.append(row("game", name, legs, cost, 1.0, days, size, link, note))
+    return found
+
+
+# ---------------------------------------------------------------- bundles (Kalshi)
+def scan_bundles(kmarkets):
     by_event = {}
     for m in kmarkets:
         by_event.setdefault(m["event_ticker"], []).append(m)
     found = []
     for et, ms in by_event.items():
-        if len(ms) < 2:
+        if len(ms) < 2 or et.split("-")[0] in SERIES_LEAGUE:
             continue
         if sum(num(m.get("yes_bid_dollars")) for m in ms) < MIN_BID_SUM:
             continue
@@ -203,86 +477,23 @@ def scan_bundles(kmarkets, max_days):
         for strat, cost, payout, size in cands:
             if (payout - cost) / cost * 100 < MIN_PROFIT_PCT:
                 continue
-            # only now ask Kalshi whether the outcomes really are "exactly one wins"
-            try:
+            try:  # only now ask Kalshi whether the outcomes really are "exactly one wins"
                 ev = get_json(f"{KALSHI}/events/{et}").get("event", {})
-            except Exception:
-                continue
-            if not ev.get("mutually_exclusive"):
-                continue
-            # the event may have more outcomes than the ones closing inside our window
-            try:
+                if not ev.get("mutually_exclusive"):
+                    continue
                 allm = get_json(f"{KALSHI}/markets", {"event_ticker": et, "status": "open", "limit": 1000})["markets"]
-                if len(allm) != len(ms):
+                if len(allm) != len(ms):   # some outcomes close outside our window
                     continue
             except Exception:
                 continue
             days = max((days_until(m.get("close_time")) or 0) for m in ms)
-            found.append(row("bundle", ev.get("title", et), [(KALSHI_NAME, f"{strat} ({len(ms)} outcomes)")], cost, payout,
-                             days, round(size) if size else None,
+            found.append(row("bundle", ev.get("title", et), [(KALSHI_NAME, f"{strat} ({len(ms)} outcomes)")],
+                             cost, payout, days, round(size) if size else None,
                              f"https://kalshi.com/markets/{ev.get('series_ticker', '').lower()}"))
     return found
 
 
-# ---------------------------------------------------------------- 2. games
-def scan_games(kmarkets, poly):
-    # index Kalshi game markets: (series, yymmdd, team codes concatenated) -> {team_code: market}
-    games = {}
-    for m in kmarkets:
-        series, _, rest = m["event_ticker"].partition("-")
-        if series not in LEAGUES.values():
-            continue
-        mm = re.match(r"(\d{2}[A-Z]{3}\d{2})([A-Z0-9]+)$", rest)
-        if not mm:
-            continue
-        team = m["ticker"].rsplit("-", 1)[-1]
-        games.setdefault((series, mm.group(1), mm.group(2)), {})[team] = m
-
-    found = []
-    for p in poly:
-        slug = p.get("slug", "")
-        mm = re.match(r"([a-z]+)-([a-z0-9]+)-([a-z0-9]+)-(\d{4})-(\d{2})-(\d{2})$", slug)
-        if not mm or mm.group(1) not in LEAGUES:
-            continue
-        outs = json.loads(p.get("outcomes") or "[]")
-        if len(outs) != 2:
-            continue
-        league, t1, t2 = mm.group(1), mm.group(2).upper(), mm.group(3).upper()
-        series = LEAGUES[league]
-        gdate = datetime(int(mm.group(4)), int(mm.group(5)), int(mm.group(6)))
-        game = None
-        for shift in (0, 1, -1):  # dates can differ by a day (time zones)
-            key = (gdate + timedelta(days=shift)).strftime("%y%b%d").upper()
-            game = games.get((series, key, t1 + t2)) or games.get((series, key, t2 + t1))
-            if game:
-                break
-        if not game or t1 not in game or t2 not in game:
-            continue
-        pa = dict(zip([t1, t2], poly_prices(p)))   # Polymarket ask for each team
-        name = f"{p.get('question')}  [{league.upper()}]"
-        days = days_until(p.get("endDate"))
-        note = "tie/void rules matter" if league in TIE_RISK else ""
-        for team, other in ((t1, t2), (t2, t1)):
-            k = game[team]
-            ky, kn = num(k.get("yes_ask_dollars")), num(k.get("no_ask_dollars"))
-            # Kalshi YES team + Polymarket other team
-            if ok_price(ky) and pa[other]:
-                cost = kalshi_cost(ky) + poly_cost(pa[other])
-                if (1 - cost) / cost * 100 >= MIN_PROFIT_PCT:
-                    found.append(row("game", name, [(KALSHI_NAME, f"YES {team} wins @{ky:.2f}"),
-                                                    ("Polymarket", f"{other} @{pa[other]:.3f}")],
-                                     cost, 1.0, days, round(num(k.get("yes_ask_size_fp"))), poly_link(p), note))
-            # Kalshi NO team + Polymarket same team
-            if ok_price(kn) and pa[team]:
-                cost = kalshi_cost(kn) + poly_cost(pa[team])
-                if (1 - cost) / cost * 100 >= MIN_PROFIT_PCT:
-                    found.append(row("game", name, [(KALSHI_NAME, f"NO on {team} wins @{kn:.2f}"),
-                                                    ("Polymarket", f"{team} @{pa[team]:.3f}")],
-                                     cost, 1.0, days, round(num(k.get("no_ask_size_fp"))), poly_link(p), note))
-    return found
-
-
-# ---------------------------------------------------------------- 3. other yes/no
+# ---------------------------------------------------------------- other yes/no (Kalshi vs Polymarket)
 STOP = set("will the a an of in on by to be for at is and or before after than more less who what which "
            "does do next".split())
 KEY_WORDS = set("win wins run qualify runoff nomination nominee primary primaries state states caucus "
@@ -316,13 +527,13 @@ def scan_other(kmarkets, poly):
         if json.loads(p.get("outcomes") or "[]") != ["Yes", "No"]:
             continue
         if re.match(r"[a-z]+-[a-z0-9]+-[a-z0-9]+-\d{4}-\d{2}-\d{2}", p.get("slug", "")):
-            continue  # games handled above
+            continue  # games handled separately
         ya, na = poly_prices(p)
         if ya and na:
             pm.append((p, tokens(p.get("question", "")), ya, na))
     found = []
     for m in kmarkets:
-        if m["event_ticker"].split("-")[0] in LEAGUES.values():
+        if m["event_ticker"].split("-")[0] in SERIES_LEAGUE:
             continue
         ky, kn = num(m.get("yes_ask_dollars")), num(m.get("no_ask_dollars"))
         if not (ok_price(ky) and ok_price(kn)):
@@ -352,11 +563,7 @@ def scan_other(kmarkets, poly):
     return found
 
 
-# ---------------------------------------------------------------- alerts
-def alert_key(r):
-    return r["key"]
-
-
+# ---------------------------------------------------------------- alerts / output
 def alert_text(r):
     """(title, body) for a phone notification."""
     title = f"{r['profit_pct']}% arb on {r['platforms']}"
@@ -379,7 +586,7 @@ def notify(rows):
         seen = {}
     now = time.time()
     seen = {k: t for k, t in seen.items() if now - t < 6 * 3600}   # re-alert after 6 hours
-    new = [r for r in rows if alert_key(r) not in seen and not r["verdict"].startswith("SUSPICIOUS")]
+    new = [r for r in rows if r["key"] not in seen and not r["verdict"].startswith("SUSPICIOUS")]
     for r in new[:5]:
         title, body = alert_text(r)
         req = urllib.request.Request(f"https://ntfy.sh/{topic}", data=body.encode("utf-8"), method="POST",
@@ -388,9 +595,8 @@ def notify(rows):
             urllib.request.urlopen(req, timeout=15).read()
         except Exception as e:
             print(f"  alert failed: {e}")
-        seen[alert_key(r)] = now
-    for r in new[5:]:
-        seen[alert_key(r)] = now
+    for r in new:
+        seen[r["key"]] = now
     os.makedirs(os.path.dirname(STATE), exist_ok=True)
     with open(STATE, "w", encoding="utf-8") as f:
         json.dump(seen, f)
@@ -410,17 +616,27 @@ def save(rows):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--days", type=float, default=MAX_DAYS, help="max days until the market settles")
+    ap.add_argument("--games-only", action="store_true", help="only scan games (fast)")
+    ap.add_argument("--novig", action="store_true", help="also check Novig + ProphetX (uses Odds API credits)")
     ap.add_argument("--notify", action="store_true", help="send new finds to your phone (needs NTFY_TOPIC)")
     a = ap.parse_args()
 
     t0 = time.time()
-    print(f"Scanning markets that settle within {a.days:g} days...")
-    km = fetch_kalshi(a.days)
+    print(f"Scanning {'games' if a.games_only else 'markets'} that settle within {a.days:g} days...")
+    km = fetch_kalshi(a.days, list(KALSHI_SERIES.values()) if a.games_only else None)
     print(f"  Kalshi: {len(km)} markets")
-    pm = fetch_poly(a.days)
+    pm = fetch_poly(a.days, games_only=a.games_only)
     print(f"  Polymarket: {len(pm)} markets")
+    cg = fetch_crypto(a.days)
+    print(f"  Crypto.com: {len(cg)} games")
+    og = fetch_odds_api(a.days) if a.novig else []
+    if a.novig:
+        print(f"  Novig/ProphetX: {len(og)} game prices")
 
-    rows = scan_bundles(km, a.days) + scan_games(km, pm) + scan_other(km, pm)
+    games = kalshi_games(km) + poly_games(pm) + cg + og
+    rows = scan_games(games)
+    if not a.games_only:
+        rows += scan_bundles(km) + scan_other(km, pm)
     rows.sort(key=lambda r: (r["verdict"].startswith("SUSPICIOUS"), -r["profit_pct"]))
 
     print(f"\n=== {len(rows)} possible arb(s) at {MIN_PROFIT_PCT}%+ after fees ===")

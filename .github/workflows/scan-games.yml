@@ -1,0 +1,41 @@
+name: Games scan (every 10 min)
+
+on:
+  schedule:
+    - cron: "*/10 * * * *"   # games only: Kalshi/Robinhood, Polymarket, Crypto.com (~1 min per run)
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: arb-games
+  cancel-in-progress: false
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Restore alert memory
+        uses: actions/cache/restore@v4
+        with:
+          path: state
+          key: seen-${{ github.run_id }}
+          restore-keys: seen-
+      - name: Run scanner
+        env:
+          NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
+        run: |
+          mkdir -p state
+          python scanner.py --days 5 --games-only --notify
+      - name: Save alert memory
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: state
+          key: seen-${{ github.run_id }}
