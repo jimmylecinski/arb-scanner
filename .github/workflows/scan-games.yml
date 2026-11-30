@@ -1,4 +1,5 @@
 name: Games scan (every 10 min)
+# Platforms: Kalshi/Robinhood + Polymarket (Crypto.com games are off - see USE_CRYPTO_GAMES in scanner.py)
 
 # Started every 10 minutes by the outside timer (cron-job.org) - see TIMER_SETUP.md.
 # In the first 10 minutes of each hour it also starts the full scan, so only ONE timer is needed.

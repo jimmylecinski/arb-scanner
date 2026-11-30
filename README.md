@@ -41,7 +41,7 @@ It checks three kinds of arb:
 
 Results are saved as CSV files (they open in Excel) in the `results` folder.
 
-**Platforms checked:** Kalshi/Robinhood, Polymarket and Crypto.com.
+**Platforms checked:** Kalshi/Robinhood and Polymarket. (Crypto.com game prices are switched off with `USE_CRYPTO_GAMES = False`: its sports prices aren't tradeable for you.)
 
 **Automatic scans** run in the cloud on GitHub, so your laptop can be off:
 | workflow | how often | what it checks |

@@ -47,6 +47,7 @@ NOVIG_FEE_PCT = 1.0           # cushion for Novig (% of cost); Novig advertises 
 PROPHETX_FEE_PCT = 2.0        # cushion for ProphetX commission (% of cost); verify in the app
 MIN_BID_SUM = 0.85            # bundle check: YES bids must sum to at least this (outcome list complete)
 MATCH_THRESHOLD = 0.62        # title matching strictness for non-game markets (0-1)
+USE_CRYPTO_GAMES = False      # Crypto.com's feed shows sports prices, but they aren't tradeable for you (politics only)
 ODDS_API_SPORTS = ["basketball_nba", "americanfootball_nfl", "icehockey_nhl", "basketball_ncaab"]
 # --------------------------------------------------------------------------
 
@@ -627,8 +628,9 @@ def main():
     print(f"  Kalshi: {len(km)} markets")
     pm = fetch_poly(a.days, games_only=a.games_only)
     print(f"  Polymarket: {len(pm)} markets")
-    cg = fetch_crypto(a.days)
-    print(f"  Crypto.com: {len(cg)} games")
+    cg = fetch_crypto(a.days) if USE_CRYPTO_GAMES else []
+    if USE_CRYPTO_GAMES:
+        print(f"  Crypto.com: {len(cg)} games")
     og = fetch_odds_api(a.days) if a.novig else []
     if a.novig:
         print(f"  Novig/ProphetX: {len(og)} game prices")
