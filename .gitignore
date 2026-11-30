@@ -1,0 +1,4 @@
+results/
+state/
+__pycache__/
+*.pyc
