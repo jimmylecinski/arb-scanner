@@ -1,4 +1,4 @@
-name: Full scan (hourly)
+﻿name: Full scan (hourly)
 
 # Started once an hour by the games scan (which the outside timer starts). All markets.
 on:
@@ -31,7 +31,7 @@ jobs:
           NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
         run: |
           mkdir -p state
-          python scanner.py --days 5 --notify
+          python scanner.py --days 8 --notify
       - name: Save alert memory
         if: always()
         uses: actions/cache/save@v4

@@ -1,7 +1,8 @@
-"""
+﻿"""
 Prediction-market arbitrage scanner (read-only; it never places trades).
 
-Looks only at markets that settle soon (default: within 5 days).
+Looks only at markets that settle soon: 2%+ arbs settling within 8 days,
+and 5%+ arbs settling within 30 days.
 
 1. BUNDLE arbs on Kalshi (also what Robinhood shows for Kalshi-routed contracts):
    In a "pick one winner" event, exactly one outcome pays $1. If the YES asks of all
@@ -36,8 +37,10 @@ from datetime import datetime, timedelta, timezone
 from difflib import SequenceMatcher
 
 # ---------------------------------------------------------------- settings
-MAX_DAYS = 5                  # only markets that settle within this many days
-MIN_PROFIT_PCT = 2.0          # only report arbs returning at least this % after fees
+MAX_DAYS = 8                  # markets settling within this many days...
+MIN_PROFIT_PCT = 2.0          # ...are reported at this % profit or more (after fees)
+LONG_MAX_DAYS = 30            # markets settling within this many days...
+LONG_MIN_PROFIT_PCT = 5.0     # ...are reported only at this higher % (your money is tied up longer)
 SUSPICIOUS_PCT = 15.0         # real arbs are small; above this is almost always a mismatch / stale price
 KALSHI_FEE_COEF = 0.07        # Kalshi taker fee = ceil(0.07 * contracts * P * (1-P)) to the cent
 EXTRA_FEE_PER_CONTRACT = 0.01 # Robinhood charges about $0.01/contract; set 0 if trading on Kalshi directly
@@ -642,16 +645,18 @@ def main():
     a = ap.parse_args()
 
     t0 = time.time()
-    print(f"Scanning {'games' if a.games_only else 'markets'} that settle within {a.days:g} days...")
-    kgm = fetch_kalshi_games(a.days)
-    km = [] if a.games_only else [m for m in fetch_kalshi(a.days) if m["event_ticker"].split("-")[0] not in SERIES_LEAGUE]
+    window = max(a.days, LONG_MAX_DAYS)   # load the longer window too; short/long rules are applied below
+    print(f"Scanning {'games' if a.games_only else 'markets'}: {MIN_PROFIT_PCT}%+ if they settle within "
+          f"{a.days:g} days, {LONG_MIN_PROFIT_PCT}%+ if within {window:g} days...")
+    kgm = fetch_kalshi_games(window)
+    km = [] if a.games_only else [m for m in fetch_kalshi(window) if m["event_ticker"].split("-")[0] not in SERIES_LEAGUE]
     print(f"  Kalshi: {len(kgm)} game markets" + ("" if a.games_only else f" + {len(km)} other markets"))
-    pm = fetch_poly(a.days, games_only=a.games_only)
+    pm = fetch_poly(window, games_only=a.games_only)
     print(f"  Polymarket: {len(pm)} markets")
-    cg = fetch_crypto(a.days) if USE_CRYPTO_GAMES else []
+    cg = fetch_crypto(window) if USE_CRYPTO_GAMES else []
     if USE_CRYPTO_GAMES:
         print(f"  Crypto.com: {len(cg)} games")
-    og = fetch_odds_api(a.days) if a.novig else []
+    og = fetch_odds_api(window) if a.novig else []
     if a.novig:
         print(f"  Novig/ProphetX: {len(og)} game prices")
 
@@ -659,9 +664,12 @@ def main():
     rows = scan_games(games)
     if not a.games_only:
         rows += scan_bundles(km) + scan_other(km, pm)
+    # longer markets tie up your money, so they must clear a higher bar
+    rows = [r for r in rows if r["days_to_settle"] == "" or r["days_to_settle"] <= a.days
+            or r["profit_pct"] >= LONG_MIN_PROFIT_PCT]
     rows.sort(key=lambda r: (r["verdict"].startswith("SUSPICIOUS"), -r["profit_pct"]))
 
-    print(f"\n=== {len(rows)} possible arb(s) at {MIN_PROFIT_PCT}%+ after fees ===")
+    print(f"\n=== {len(rows)} possible arb(s) after fees ===")
     for r in rows[:20]:
         print(f"  [{r['platforms']}] {r['profit_pct']}% | {r['market']}\n      {r['strategy']} | cost {r['cost_after_fees']}"
               f" -> {r['payout']} | {r['days_to_settle']}d | size {r['size_available']} | {r['verdict']}")

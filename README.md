@@ -1,4 +1,4 @@
-# Prediction-Market Arbitrage: Starter Kit
+﻿# Prediction-Market Arbitrage: Starter Kit
 
 ## 1. What arbitrage is
 Each contract pays **$1 if it happens, $0 if it doesn't**. If you can buy *every* possible outcome for less than $1 total (after fees), you get $1 back however things turn out. The gap is your profit.
@@ -6,13 +6,13 @@ Each contract pays **$1 if it happens, $0 if it doesn't**. If you can buy *every
 **Example (two platforms):** "Will the Fed cut rates in December?"
 - Kalshi YES ask = $0.55
 - Polymarket NO ask = $0.41
-- Total = $0.96 → payout $1.00 → **$0.04 profit per pair (4.2%)**, minus fees.
+- Total = $0.96 â†’ payout $1.00 â†’ **$0.04 profit per pair (4.2%)**, minus fees.
 
 **Example (one platform, the "bundle"):** "Who will win X?" with candidates A, B and C, where exactly one must win.
-YES asks are 0.30 + 0.33 + 0.33 = $0.96 → buy one of each → one of them pays $1.
+YES asks are 0.30 + 0.33 + 0.33 = $0.96 â†’ buy one of each â†’ one of them pays $1.
 
 ## 2. The honest reality
-- **Real arbs are small**, usually 1–5%, and they get taken within seconds or minutes by bots.
+- **Real arbs are small**, usually 1â€“5%, and they get taken within seconds or minutes by bots.
 - **Your money is locked up until the market settles.** 3% over 6 months is about 6%/year, which is roughly what a savings account pays. The scanner shows `annualized_pct` so you can compare.
 - **The #1 way people lose money is a "fake arb":** the two markets *look* the same but have different rules. The first scan found dozens of these, for example:
   - Kalshi: "Will Newsom **win a state** in the primaries?" vs Polymarket: "Will Newsom **win the nomination**?" These are different questions, so you could lose on both sides.
@@ -26,11 +26,11 @@ YES asks are 0.30 + 0.33 + 0.33 = $0.96 → buy one of each → one of them pays
 - **Keep money on both sides.** You must place both legs right away, so you can't wait for a deposit to clear.
 
 ## 4. Running the scanner
-It only *reads* public prices. It never logs in and never trades. It looks only at markets that **settle within 5 days**.
+It only *reads* public prices. It never logs in and never trades. It reports arbs of **2%+ that settle within 8 days**, plus bigger ones (**5%+**) that settle within **30 days**, since those tie up your money longer.
 
 Open PowerShell in this folder and run:
 ```
-python scanner.py             # markets settling within 5 days (about 5 minutes)
+python scanner.py             # markets settling within 8 days (about 5 minutes)
 python scanner.py --days 2    # tighter window
 python scanner.py --notify    # also push new finds to your phone (needs NTFY_TOPIC set)
 ```
@@ -66,14 +66,14 @@ You can change the settings at the top of `scanner.py`: the minimum profit, the 
 1. Open both markets. Are they **the exact same question, deadline and resolution source**?
 2. Re-check **live** prices. The scanner's numbers may already be old.
 3. Is there enough size at that price on **both** sides?
-4. Work out fees on both sides (Kalshi's fee is highest near 50¢; Robinhood adds about $0.01 per contract).
+4. Work out fees on both sides (Kalshi's fee is highest near 50Â¢; Robinhood adds about $0.01 per contract).
 5. Is the annualized return worth tying up the money?
 6. Place the **thinner / less liquid leg first**, then the other right away.
 7. Write it down: date, both prices, size, fees, settle date.
 
 ## 6. Prices and fees used (estimates; verify them yourself)
-- Kalshi taker fee ≈ `ceil(0.07 × contracts × P × (1−P))`. Resting (maker) orders are often cheaper.
-- Robinhood ≈ $0.01 per contract commission.
+- Kalshi taker fee â‰ˆ `ceil(0.07 Ã— contracts Ã— P Ã— (1âˆ’P))`. Resting (maker) orders are often cheaper.
+- Robinhood â‰ˆ $0.01 per contract commission.
 - Polymarket prices come from Polymarket's public *international* data. **Polymarket US prices can be different**, so always check the US app before trading.
 
 Nothing here is financial advice; it's a tool and an explanation of how the math works. Taxes apply to winnings, so keep records.

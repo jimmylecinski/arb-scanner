@@ -1,4 +1,4 @@
-name: Games scan (every 10 min)
+﻿name: Games scan (every 10 min)
 # Platforms: Kalshi/Robinhood + Polymarket (Crypto.com games are off - see USE_CRYPTO_GAMES in scanner.py)
 
 # Started every 10 minutes by the outside timer (cron-job.org) - see TIMER_SETUP.md.
@@ -50,7 +50,7 @@ jobs:
           NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
         run: |
           mkdir -p state
-          python scanner.py --days 5 --games-only --notify
+          python scanner.py --days 8 --games-only --notify
       - name: Save alert memory
         if: always()
         uses: actions/cache/save@v4
