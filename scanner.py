@@ -61,7 +61,7 @@ STATE = os.path.join(HERE, "state", "seen.json")
 
 # one name per league, and what each platform calls it
 KALSHI_SERIES = {"nba": "KXNBAGAME", "nfl": "KXNFLGAME", "nhl": "KXNHLGAME", "mlb": "KXMLBGAME",
-                 "cbb": "KXNCAAMBGAME", "cfb": "KXNCAAFGAME", "wnba": "KXWNBAGAME"}
+                 "cbb": "KXNCAAMBGAME", "cwbb": "KXNCAAWBGAME", "cfb": "KXNCAAFGAME", "wnba": "KXWNBAGAME"}
 SERIES_LEAGUE = {v: k for k, v in KALSHI_SERIES.items()}
 CRYPTO_KINDS = {"NBA": "nba", "NFL": "nfl", "NHL": "nhl", "MLB": "mlb", "CBB": "cbb", "CFB": "cfb", "WNBA": "wnba"}
 ODDS_LEAGUE = {"basketball_nba": "nba", "americanfootball_nfl": "nfl", "icehockey_nhl": "nhl",
@@ -164,13 +164,31 @@ def row(kind, name, legs, cost, payout, days, size, link, extra=""):
 
 
 # ---------------------------------------------------------------- fetch: Kalshi
+def fetch_kalshi_games(max_days):
+    """Kalshi game markets stay open ~1-2 weeks after the game, so filter by the GAME date in the ticker."""
+    out = fetch_kalshi(None, list(KALSHI_SERIES.values()))
+    today = datetime.now(timezone.utc).date()
+    keep = []
+    for m in out:
+        mm = re.match(r"[A-Z0-9]+-(\d{2}[A-Z]{3}\d{2})", m["event_ticker"])
+        try:
+            d = datetime.strptime(mm.group(1).title(), "%y%b%d").date()
+        except (AttributeError, ValueError):
+            continue
+        if today - timedelta(days=1) <= d <= today + timedelta(days=max_days):
+            keep.append(m)
+    return keep
+
+
 def fetch_kalshi(max_days, series=None):
-    max_ts = int(time.time() + max_days * 86400)
+    max_ts = int(time.time() + max_days * 86400) if max_days else None
     out = []
     for s in (series or [None]):
         cursor = None
         while True:
-            p = {"status": "open", "limit": 1000, "mve_filter": "exclude", "max_close_ts": max_ts}
+            p = {"status": "open", "limit": 1000, "mve_filter": "exclude"}
+            if max_ts:
+                p["max_close_ts"] = max_ts
             if s:
                 p["series_ticker"] = s
             if cursor:
@@ -297,9 +315,10 @@ def kalshi_games(kmarkets):
             cost, buy, size = min(opts)
             teams.append(team(code, [name], cost, buy, round(size) if size else None))
         if len(teams) == 2:
+            game_day = datetime(date.year, date.month, date.day, 23, tzinfo=timezone.utc)
             games.append({"platform": KALSHI_NAME, "league": SERIES_LEAGUE[series], "date": date,
                           "title": " vs. ".join(m.get("yes_sub_title") or "?" for m in ms),
-                          "days": days_until(ms[0].get("close_time")),
+                          "days": days_until(game_day.isoformat()),
                           "link": f"https://kalshi.com/markets/{series.lower()}", "teams": teams})
     return games
 
@@ -624,8 +643,9 @@ def main():
 
     t0 = time.time()
     print(f"Scanning {'games' if a.games_only else 'markets'} that settle within {a.days:g} days...")
-    km = fetch_kalshi(a.days, list(KALSHI_SERIES.values()) if a.games_only else None)
-    print(f"  Kalshi: {len(km)} markets")
+    kgm = fetch_kalshi_games(a.days)
+    km = [] if a.games_only else [m for m in fetch_kalshi(a.days) if m["event_ticker"].split("-")[0] not in SERIES_LEAGUE]
+    print(f"  Kalshi: {len(kgm)} game markets" + ("" if a.games_only else f" + {len(km)} other markets"))
     pm = fetch_poly(a.days, games_only=a.games_only)
     print(f"  Polymarket: {len(pm)} markets")
     cg = fetch_crypto(a.days) if USE_CRYPTO_GAMES else []
@@ -635,7 +655,7 @@ def main():
     if a.novig:
         print(f"  Novig/ProphetX: {len(og)} game prices")
 
-    games = kalshi_games(km) + poly_games(pm) + cg + og
+    games = kalshi_games(kgm) + poly_games(pm) + cg + og
     rows = scan_games(games)
     if not a.games_only:
         rows += scan_bundles(km) + scan_other(km, pm)
