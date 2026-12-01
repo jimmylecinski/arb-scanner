@@ -41,6 +41,8 @@ MAX_DAYS = 8                  # markets settling within this many days...
 MIN_PROFIT_PCT = 2.0          # ...are reported at this % profit or more (after fees)
 LONG_MAX_DAYS = 30            # markets settling within this many days...
 LONG_MIN_PROFIT_PCT = 5.0     # ...are reported only at this higher % (your money is tied up longer)
+LIVE_LOOKBACK_HOURS = 6       # treat games that started this many hours ago as possibly live
+LIVE_RESCAN_SECONDS = 30      # while games are live, rescan this often (--live-minutes)
 SUSPICIOUS_PCT = 15.0         # real arbs are small; above this is almost always a mismatch / stale price
 KALSHI_FEE_COEF = 0.07        # Kalshi taker fee = ceil(0.07 * contracts * P * (1-P)) to the cent
 EXTRA_FEE_PER_CONTRACT = 0.01 # Robinhood charges about $0.01/contract; set 0 if trading on Kalshi directly
@@ -227,6 +229,33 @@ def fetch_poly(max_days, games_only=False):
     return [m for m in out if m.get("enableOrderBook") and m.get("active", True)]
 
 
+def fetch_poly_live(hours=LIVE_LOOKBACK_HOURS):
+    """Polymarket sets a game's endDate to its START time, so games in progress fall outside the normal
+    window. Fetch moneyline markets that started in the last few hours (live games)."""
+    now = datetime.now(timezone.utc)
+    p = {"closed": "false", "limit": 100, "sports_market_types": "moneyline",
+         "end_date_min": (now - timedelta(hours=hours)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+         "end_date_max": now.strftime("%Y-%m-%dT%H:%M:%SZ")}
+    out, cursor = [], None
+    for _ in range(50):
+        if cursor:
+            p["after_cursor"] = cursor
+        d = get_json(f"{GAMMA}/markets/keyset", p)
+        ms = d.get("markets") or []
+        out.extend(ms)
+        cursor = d.get("next_cursor")
+        if not cursor or not ms:
+            break
+    return [m for m in out if m.get("enableOrderBook") and m.get("active", True)]
+
+
+def poly_is_live(m):
+    """Started, and not yet decided (price not pinned near 0 or 1)."""
+    start = parse_time(m.get("gameStartTime") or m.get("endDate"))
+    bid = num(m.get("bestBid"))
+    return bool(start and start <= datetime.now(timezone.utc) and 0.03 < bid < 0.97)
+
+
 def poly_prices(m):
     """(ask for outcome 0, ask for outcome 1). Buying outcome 1 = selling outcome 0 at its bid."""
     ask0, bid0 = num(m.get("bestAsk")), num(m.get("bestBid"))
@@ -343,7 +372,7 @@ def poly_games(poly):
         games.append({"platform": "Polymarket", "league": mm.group(1),
                       "date": datetime.strptime(mm.group(4), "%Y-%m-%d").date(),
                       "title": p.get("question", ""), "days": days_until(p.get("endDate")),
-                      "link": poly_link(p), "teams": teams})
+                      "link": poly_link(p), "teams": teams, "live": poly_is_live(p)})
     return games
 
 
@@ -465,6 +494,8 @@ def scan_games(games):
             (x1, x2), (y1, y2) = pairs      # x = team X on each platform, y = team Y
             name = f"{g1['title']}  [{g1['league'].upper()}]"
             note = "tie/void rules matter" if g1["league"] in TIE_RISK else ""
+            if g1.get("live") or g2.get("live"):
+                note = "LIVE game - prices move fast, act quickly" + (f"; {note}" if note else "")
             days = g1["days"] or g2["days"]
             for (ta, ga), (tb, gb) in (((x1, g1), (y2, g2)), ((y1, g1), (x2, g2))):
                 cost = ta["cost"] + tb["cost"]
@@ -589,7 +620,8 @@ def scan_other(kmarkets, poly):
 # ---------------------------------------------------------------- alerts / output
 def alert_text(r):
     """(title, body) for a phone notification."""
-    title = f"{r['profit_pct']}% arb on {r['platforms']}"
+    live = "LIVE " if "LIVE game" in r["verdict"] else ""
+    title = f"{live}{r['profit_pct']}% arb on {r['platforms']}"
     body = (f"{r['market']}\n"
             + "\n".join(f"- {leg}" for leg in r["strategy"].split("  +  ")) + "\n"
             f"Cost ${r['cost_after_fees']} -> pays ${r['payout']} | settles in {r['days_to_settle']}d | "
@@ -636,22 +668,66 @@ def save(rows):
     return path
 
 
+def dedupe(markets):
+    seen, out = set(), []
+    for m in markets:
+        if m.get("id") not in seen:
+            seen.add(m.get("id"))
+            out.append(m)
+    return out
+
+
+def show(rows):
+    for r in rows[:20]:
+        print(f"  [{r['platforms']}] {r['profit_pct']}% | {r['market']}\n      {r['strategy']} | cost {r['cost_after_fees']}"
+              f" -> {r['payout']} | {r['days_to_settle']}d | size {r['size_available']} | {r['verdict']}")
+
+
+def live_loop(minutes, notify_on, t0):
+    """Rescan today's games every LIVE_RESCAN_SECONDS while any game is in progress."""
+    deadline = t0 + minutes * 60
+    n = 0
+    while time.time() + LIVE_RESCAN_SECONDS + 20 < deadline:
+        time.sleep(LIVE_RESCAN_SECONDS)
+        try:
+            pg = poly_games(dedupe(fetch_poly_live() + fetch_poly(1, games_only=True)))
+            live = sum(g["live"] for g in pg)
+            if not live:
+                print("  No games in progress - stopping live mode.")
+                return
+            rows = scan_games(kalshi_games(fetch_kalshi_games(1)) + pg)
+        except Exception as e:
+            print(f"  live scan error: {e}")
+            continue
+        n += 1
+        rows.sort(key=lambda r: (r["verdict"].startswith("SUSPICIOUS"), -r["profit_pct"]))
+        print(f"  live scan {n} ({datetime.now(timezone.utc):%H:%M:%S} UTC, {live} live games): {len(rows)} arb(s)")
+        if rows:
+            show(rows)
+            if notify_on:
+                notify(rows)
+    print(f"  Live mode finished after {n} rescans.")
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--days", type=float, default=MAX_DAYS, help="max days until the market settles")
     ap.add_argument("--games-only", action="store_true", help="only scan games (fast)")
     ap.add_argument("--novig", action="store_true", help="also check Novig + ProphetX (uses Odds API credits)")
     ap.add_argument("--notify", action="store_true", help="send new finds to your phone (needs NTFY_TOPIC)")
+    ap.add_argument("--live-minutes", type=float, default=0,
+                    help=f"afterwards, keep rescanning every {LIVE_RESCAN_SECONDS}s for up to this many minutes "
+                         "while games are in progress")
     a = ap.parse_args()
 
     t0 = time.time()
     window = max(a.days, LONG_MAX_DAYS)   # load the longer window too; short/long rules are applied below
     print(f"Scanning {'games' if a.games_only else 'markets'}: {MIN_PROFIT_PCT}%+ if they settle within "
-          f"{a.days:g} days, {LONG_MIN_PROFIT_PCT}%+ if within {window:g} days...")
+          f"{a.days:g} days, {LONG_MIN_PROFIT_PCT}%+ if within {window:g} days (live games included)...")
     kgm = fetch_kalshi_games(window)
     km = [] if a.games_only else [m for m in fetch_kalshi(window) if m["event_ticker"].split("-")[0] not in SERIES_LEAGUE]
     print(f"  Kalshi: {len(kgm)} game markets" + ("" if a.games_only else f" + {len(km)} other markets"))
-    pm = fetch_poly(window, games_only=a.games_only)
+    pm = dedupe(fetch_poly_live() + fetch_poly(window, games_only=a.games_only))
     print(f"  Polymarket: {len(pm)} markets")
     cg = fetch_crypto(window) if USE_CRYPTO_GAMES else []
     if USE_CRYPTO_GAMES:
@@ -660,7 +736,9 @@ def main():
     if a.novig:
         print(f"  Novig/ProphetX: {len(og)} game prices")
 
-    games = kalshi_games(kgm) + poly_games(pm) + cg + og
+    pg = poly_games(pm)
+    print(f"  Games in progress right now: {sum(g['live'] for g in pg)}")
+    games = kalshi_games(kgm) + pg + cg + og
     rows = scan_games(games)
     if not a.games_only:
         rows += scan_bundles(km) + scan_other(km, pm)
@@ -670,15 +748,18 @@ def main():
     rows.sort(key=lambda r: (r["verdict"].startswith("SUSPICIOUS"), -r["profit_pct"]))
 
     print(f"\n=== {len(rows)} possible arb(s) after fees ===")
-    for r in rows[:20]:
-        print(f"  [{r['platforms']}] {r['profit_pct']}% | {r['market']}\n      {r['strategy']} | cost {r['cost_after_fees']}"
-              f" -> {r['payout']} | {r['days_to_settle']}d | size {r['size_available']} | {r['verdict']}")
+    show(rows)
     if rows:
         print(f"\n  Saved -> {save(rows)}")
         if a.notify:
             notify(rows)
     else:
         print("  None right now. That's normal; arbs are rare and short-lived.")
+    if a.live_minutes and not any(g["live"] for g in pg):
+        print("\nNo games in progress - skipping live mode.")
+    elif a.live_minutes:
+        print(f"\nLive mode: rescanning every {LIVE_RESCAN_SECONDS}s while games are in progress...")
+        live_loop(a.live_minutes, a.notify, t0)
     print(f"\nDone in {time.time() - t0:.0f}s. Always re-check live prices and both sites' rules before trading.")
 
 

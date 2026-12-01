@@ -50,7 +50,8 @@ jobs:
           NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
         run: |
           mkdir -p state
-          python scanner.py --days 8 --games-only --notify
+          # while games are in progress, keep rescanning every 30s until the next timer run
+          python scanner.py --days 8 --games-only --notify --live-minutes 8
       - name: Save alert memory
         if: always()
         uses: actions/cache/save@v4

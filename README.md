@@ -46,8 +46,10 @@ Results are saved as CSV files (they open in Excel) in the `results` folder.
 **Automatic scans** run in the cloud on GitHub, so your laptop can be off:
 | workflow | how often | what it checks |
 |---|---|---|
-| `scan-games.yml` | every 10 min | games on Kalshi/Robinhood, Polymarket and Crypto.com (about 30 seconds) |
-| `scan.yml` | every hour | everything: games, bundles, other yes/no markets (about 8 minutes) |
+| `scan-games.yml` | every 10 min, and **every 30 seconds while games are live** | games on Kalshi/Robinhood and Polymarket, including games in progress |
+| `scan.yml` | every hour | everything: games, bundles, other yes/no markets (about 11 minutes) |
+
+**Live games:** price gaps open most often mid-game, when one site reacts to a score faster than the other. Alerts for these start with **LIVE**. They can vanish within seconds, so re-check both prices before you buy, and skip it if either side has moved.
 New finds go to your phone through the ntfy app. The same arb is only re-sent after 6 hours, and anything marked SUSPICIOUS is never sent.
 Your ntfy channel name is stored only as a GitHub secret called `NTFY_TOPIC`. **Never put it in a file in this repo**, because the repo is public.
 
