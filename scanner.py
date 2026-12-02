@@ -43,6 +43,7 @@ LONG_MAX_DAYS = 30            # markets settling within this many days...
 LONG_MIN_PROFIT_PCT = 5.0     # ...are reported only at this higher % (your money is tied up longer)
 LIVE_LOOKBACK_HOURS = 6       # treat games that started this many hours ago as possibly live
 LIVE_RESCAN_SECONDS = 30      # while games are live, rescan this often (--live-minutes)
+STAKE_BUDGET = 10.0           # alerts say how to split this many dollars across the legs
 SUSPICIOUS_PCT = 15.0         # real arbs are small; above this is almost always a mismatch / stale price
 KALSHI_FEE_COEF = 0.07        # Kalshi taker fee = ceil(0.07 * contracts * P * (1-P)) to the cent
 EXTRA_FEE_PER_CONTRACT = 0.01 # Robinhood charges about $0.01/contract; set 0 if trading on Kalshi directly
@@ -149,7 +150,23 @@ def norm(s):
     return " ".join(re.findall(r"[a-z0-9]+", (s or "").lower().replace("&", " and ")))
 
 
-def row(kind, name, legs, cost, payout, days, size, link, extra=""):
+def stake_plan(legs, leg_costs, budget=None):
+    """How to split `budget` dollars across the legs so every outcome pays the same.
+    leg_costs = fee-inclusive cost of ONE contract on each leg (same order as legs)."""
+    budget = budget or STAKE_BUDGET
+    if not leg_costs or len(leg_costs) != len(legs) or sum(leg_costs) <= 0:
+        return ""
+    sets = budget / sum(leg_costs)            # contracts to buy on EACH leg
+    lines = []
+    for (plat, what), c in zip(legs, leg_costs):
+        price = re.search(r"@([0-9.]+)", what)
+        n = f" (~{sets:.0f} contracts @{float(price.group(1)):.2f})" if price else ""
+        lines.append(f"${sets * c:.2f} on {plat}: {re.sub(r' @[0-9.]+', '', what)}{n}")
+    lines.append(f"Either way you get back ${sets:.2f} (profit ${sets - budget:.2f})")
+    return "\n".join(lines)
+
+
+def row(kind, name, legs, cost, payout, days, size, link, extra="", leg_costs=None):
     """legs = list of (platform, what to buy), e.g. [("Kalshi/Robinhood", "YES Minnesota @0.30")]"""
     profit = payout - cost
     pct = profit / cost * 100
@@ -165,6 +182,7 @@ def row(kind, name, legs, cost, payout, days, size, link, extra=""):
         "days_to_settle": round(days, 1) if days else "",
         "size_available": size if size not in (None, 0) else "unknown",
         "link": link,
+        "stakes": stake_plan(legs, leg_costs) if payout == 1.0 else "",
     }
 
 
@@ -367,8 +385,8 @@ def poly_games(poly):
         a0, a1 = poly_prices(p)
         if not (a0 and a1):
             continue
-        teams = [team(mm.group(2), [outs[0]], poly_cost(a0), f"'{outs[0]}' @{a0:.3f}"),
-                 team(mm.group(3), [outs[1]], poly_cost(a1), f"'{outs[1]}' @{a1:.3f}")]
+        teams = [team(mm.group(2), [outs[0]], poly_cost(a0), f"'{outs[0]} to win' @{a0:.3f}"),
+                 team(mm.group(3), [outs[1]], poly_cost(a1), f"'{outs[1]} to win' @{a1:.3f}")]
         games.append({"platform": "Polymarket", "league": mm.group(1),
                       "date": datetime.strptime(mm.group(4), "%Y-%m-%d").date(),
                       "title": p.get("question", ""), "days": days_until(p.get("endDate")),
@@ -504,7 +522,8 @@ def scan_games(games):
                 size = min(s for s in (ta["size"], tb["size"]) if s) if (ta["size"] or tb["size"]) else None
                 legs = [(ga["platform"], ta["buy"]), (gb["platform"], tb["buy"])]
                 link = next((g["link"] for g in (ga, gb) if g["platform"] != KALSHI_NAME), ga["link"])
-                found.append(row("game", name, legs, cost, 1.0, days, size, link, note))
+                found.append(row("game", name, legs, cost, 1.0, days, size, link, note,
+                                 leg_costs=[ta["cost"], tb["cost"]]))
     return found
 
 
@@ -613,7 +632,8 @@ def scan_other(kmarkets, poly):
             if (1 - cost) / cost * 100 >= MIN_PROFIT_PCT:
                 legs = [(KALSHI_NAME, f"{ks} @{kp:.2f}"), ("Polymarket", f"{ps} @{pp:.3f}")]
                 found.append(row("other", f"K: {title}  |  P: {p.get('question')}", legs, cost, 1.0, days,
-                                 None, poly_link(p), f"title match {best_s:.2f} - compare rules"))
+                                 None, poly_link(p), f"title match {best_s:.2f} - compare rules",
+                                 leg_costs=[kalshi_cost(kp), poly_cost(pp)]))
     return found
 
 
@@ -622,8 +642,11 @@ def alert_text(r):
     """(title, body) for a phone notification."""
     live = "LIVE " if "LIVE game" in r["verdict"] else ""
     title = f"{live}{r['profit_pct']}% arb on {r['platforms']}"
-    body = (f"{r['market']}\n"
-            + "\n".join(f"- {leg}" for leg in r["strategy"].split("  +  ")) + "\n"
+    if r.get("stakes"):
+        plan = f"With ${STAKE_BUDGET:g}:\n{r['stakes']}\n"
+    else:
+        plan = "".join(f"- {leg}\n" for leg in r["strategy"].split("  +  "))
+    body = (f"{r['market']}\n" + plan +
             f"Cost ${r['cost_after_fees']} -> pays ${r['payout']} | settles in {r['days_to_settle']}d | "
             f"size {r['size_available']}\n{r['verdict']}")
     return title, body
