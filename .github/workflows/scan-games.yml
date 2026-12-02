@@ -51,7 +51,7 @@ jobs:
         run: |
           mkdir -p state
           # while games are in progress, keep rescanning every 30s until the next timer run
-          python scanner.py --days 8 --games-only --notify --live-minutes 8
+          python scanner.py --days 8 --games-only --notify --live-minutes 8 --favorites
       - name: Save alert memory
         if: always()
         uses: actions/cache/save@v4

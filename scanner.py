@@ -740,6 +740,8 @@ def scan_other(kmarkets, poly):
 # ---------------------------------------------------------------- alerts / output
 def alert_text(r):
     """(title, body) for a phone notification."""
+    if r.get("alert"):            # undervalued-favorite alerts bring their own text
+        return r["alert"]
     live = "LIVE " if "LIVE game" in r["verdict"] else ""
     title = f"{live}{r['profit_pct']}% arb on {r['platforms']}"
     if r.get("stakes"):
@@ -777,7 +779,7 @@ def notify(rows):
     seen = {k: t for k, t in seen.items() if now - t < 6 * 3600}   # re-alert after 6 hours
     new = [r for r in rows if r["key"] not in seen and not r["verdict"].startswith("SUSPICIOUS")]
     prev, PREV_KEYS = PREV_KEYS, {r["key"] for r in rows}
-    ready = [r for r in new if r["type"] != "game" or (prev is not None and r["key"] in prev)]
+    ready = [r for r in new if r["type"] not in ("game", "fav-live") or (prev is not None and r["key"] in prev)]
     waiting = len(new) - len(ready)
     for r in ready[:5]:
         title, body = alert_text(r)
@@ -824,7 +826,19 @@ def show(rows):
               f" -> {r['payout']} | {r['days_to_settle']}d | size {r['size_available']} | {r['verdict']}")
 
 
-def live_loop(minutes, notify_on, t0):
+def find_favorites(market_games, days, live_only=False):
+    import favorites
+    try:
+        fav = favorites.find(market_games, days, live_only=live_only)
+    except Exception as e:
+        print(f"  favorites check failed: {e}")
+        return []
+    print(f"  Undervalued favorites: {len(fav)}")
+    favorites.show(fav)
+    return fav[:favorites.MAX_ALERTS]
+
+
+def live_loop(minutes, notify_on, t0, fav_on=False):
     """Rescan today's games every LIVE_RESCAN_SECONDS while any game is in progress."""
     deadline = t0 + minutes * 60
     n = 0
@@ -836,7 +850,8 @@ def live_loop(minutes, notify_on, t0):
             if not live:
                 print("  No games in progress - stopping live mode.")
                 return
-            rows = scan_games(kalshi_games(fetch_kalshi_games(1)) + pg)
+            kg = kalshi_games(fetch_kalshi_games(1))
+            rows = scan_games(kg + pg)
         except Exception as e:
             print(f"  live scan error: {e}")
             continue
@@ -844,6 +859,8 @@ def live_loop(minutes, notify_on, t0):
         rows.sort(key=lambda r: (r["verdict"].startswith("SUSPICIOUS"), -r["profit_pct"]))
         print(f"  live scan {n} ({datetime.now(timezone.utc):%H:%M:%S} UTC, {live} live games): {len(rows)} arb(s)")
         show(rows)
+        if fav_on:
+            rows = rows + find_favorites(kg + pg, 1, live_only=True)
         if notify_on:
             notify(rows)   # also when empty, so a gap must appear in two scans IN A ROW
     print(f"  Live mode finished after {n} rescans.")
@@ -858,6 +875,8 @@ def main():
     ap.add_argument("--live-minutes", type=float, default=0,
                     help=f"afterwards, keep rescanning every {LIVE_RESCAN_SECONDS}s for up to this many minutes "
                          "while games are in progress")
+    ap.add_argument("--favorites", action="store_true",
+                    help="also look for undervalued heavy favorites (see favorites.py)")
     a = ap.parse_args()
 
     t0 = time.time()
@@ -897,7 +916,8 @@ def main():
         print(f"\n  Saved -> {save(rows)}")
     else:
         print("  None right now. That's normal; arbs are rare and short-lived.")
-    if a.notify and notify(rows):
+    fav = find_favorites(kalshi_games(kgm) + pg, a.days) if a.favorites else []
+    if a.notify and notify(rows + fav):
         # new game arbs only get sent if they're still there a moment later
         print(f"\nSecond look in {CONFIRM_SECONDS}s...")
         time.sleep(CONFIRM_SECONDS)
@@ -913,7 +933,7 @@ def main():
         print("\nNo games in progress - skipping live mode.")
     elif a.live_minutes:
         print(f"\nLive mode: rescanning every {LIVE_RESCAN_SECONDS}s while games are in progress...")
-        live_loop(a.live_minutes, a.notify, t0)
+        live_loop(a.live_minutes, a.notify, t0, fav_on=a.favorites)
     print(f"\nDone in {time.time() - t0:.0f}s. Always re-check live prices and both sites' rules before trading.")
 
 

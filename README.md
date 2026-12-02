@@ -66,6 +66,16 @@ Your ntfy channel name is stored only as a GitHub secret called `NTFY_TOPIC`. **
 
 You can change the settings at the top of `scanner.py`: the minimum profit, the fees, and how strict the matching is.
 
+## 4b. Undervalued heavy favorites (not arbitrage)
+The games scan also looks for teams with **at least an 85% fair chance to win** whose price on Kalshi/Robinhood or Polymarket US (after fees) is clearly **below** that chance. The code is in `favorites.py`.
+
+- **Fair chance before the game:** DraftKings' moneyline (from ESPN's free data) with the bookmaker's margin removed by the "power" method (weight 3), blended with ESPN's matchup model (weight 1).
+- **Fair chance during the game:** ESPN's live win probability. The pre-game line is out of date by then.
+- **Flagged only if:** the fair chance is 85%+, every source on its own rates the team above your all-in price, the gap is at least 3 points (5 live), and the market price is between 70¢ and 97¢. A gap over 15 points is treated as bad data.
+- **Ranked by expected return.** At most 3 are sent per scan. Live ones must also show up in two scans in a row.
+
+**This is betting, not arbitrage.** If the favorite loses, you lose your whole stake. An 85% favorite loses about 1 game in 7; a 95% favorite loses about 1 in 20. A single loss wipes out the profit from many wins. It only comes out ahead over many bets, and only if these fair chances are more accurate than the market. When first tested, prediction-market prices for 85%+ favorites were within about 1 point of DraftKings on average, so real gaps of 3+ points are uncommon.
+
 ## 5. Checklist before every trade
 1. Open both markets. Are they **the exact same question, deadline and resolution source**?
 2. Re-check **live** prices. The scanner's numbers may already be old.
