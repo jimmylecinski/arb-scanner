@@ -36,12 +36,12 @@ python scanner.py --notify    # also push new finds to your phone (needs NTFY_TO
 ```
 It checks three kinds of arb:
 - **bundle:** buy every outcome of one Kalshi event.
-- **game:** NBA/NFL/NHL/MLB/college games on Kalshi vs Polymarket, matched by team codes and date (reliable).
-- **other:** yes/no questions matched by title (less reliable, so always compare the rules).
+- **game:** NBA/NFL/NHL/MLB/college games on Kalshi vs **Polymarket US**, matched by team and date (reliable).
+- **other:** yes/no questions matched by title against *international* Polymarket. Off by default (`USE_POLY_INTL = False`), since you can't trade there.
 
 Results are saved as CSV files (they open in Excel) in the `results` folder.
 
-**Platforms checked:** Kalshi/Robinhood and Polymarket. (Crypto.com game prices are switched off with `USE_CRYPTO_GAMES = False`: its sports prices aren't tradeable for you.)
+**Platforms checked:** Kalshi/Robinhood and **Polymarket US** (its public price feed at gateway.polymarket.us, with each market's own fee rate). (Crypto.com game prices are switched off with `USE_CRYPTO_GAMES = False`: its sports prices aren't tradeable for you.)
 
 **Automatic scans** run in the cloud on GitHub, so your laptop can be off:
 | workflow | how often | what it checks |
@@ -78,6 +78,6 @@ You can change the settings at the top of `scanner.py`: the minimum profit, the 
 ## 6. Prices and fees used (estimates; verify them yourself)
 - Kalshi taker fee â‰ˆ `ceil(0.07 Ã— contracts Ã— P Ã— (1âˆ’P))`. Resting (maker) orders are often cheaper.
 - Robinhood â‰ˆ $0.01 per contract commission.
-- Polymarket prices come from Polymarket's public *international* data. **Polymarket US prices can be different**, so always check the US app before trading.
+- Polymarket prices come from **Polymarket US**. Its taker fee is `coefficient × P × (1−P)` per contract; the scanner reads the coefficient from each market (0.11 at the time of writing).
 
 Nothing here is financial advice; it's a tool and an explanation of how the math works. Taxes apply to winnings, so keep records.

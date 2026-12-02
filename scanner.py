@@ -54,12 +54,16 @@ NOVIG_FEE_PCT = 1.0           # cushion for Novig (% of cost); Novig advertises 
 PROPHETX_FEE_PCT = 2.0        # cushion for ProphetX commission (% of cost); verify in the app
 MIN_BID_SUM = 0.85            # bundle check: YES bids must sum to at least this (outcome list complete)
 MATCH_THRESHOLD = 0.62        # title matching strictness for non-game markets (0-1)
+USE_POLY_INTL = False         # international Polymarket isn't open to US users, so it's off; Polymarket US is used
+PMUS_NAME = "Polymarket US"
+PMUS_LEAGUE = {"wcbb": "cwbb"}  # Polymarket US league code -> this scanner's league code
 USE_CRYPTO_GAMES = False      # Crypto.com's feed shows sports prices, but they aren't tradeable for you (politics only)
 ODDS_API_SPORTS = ["basketball_nba", "americanfootball_nfl", "icehockey_nhl", "basketball_ncaab"]
 # --------------------------------------------------------------------------
 
 KALSHI = "https://api.elections.kalshi.com/trade-api/v2"
-GAMMA = "https://gamma-api.polymarket.com"
+GAMMA = "https://gamma-api.polymarket.com"     # Polymarket INTERNATIONAL (not available to US users)
+PMUS = "https://gateway.polymarket.us"          # Polymarket US public market data (no key needed)
 CRYPTO = "https://data-api.crypto.com/api/v1/predictions"
 ODDS = "https://api.the-odds-api.com/v4"
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -148,7 +152,25 @@ def us_date(iso):
 
 
 def norm(s):
-    return " ".join(re.findall(r"[a-z0-9]+", (s or "").lower().replace("&", " and ")))
+    words = re.findall(r"[a-z0-9]+", (s or "").lower().replace("&", " and "))
+    # "St." means Saint at the start ("St. John's") and State elsewhere ("Colorado St.")
+    words = [("saint" if i == 0 else "state") if w == "st" else w for i, w in enumerate(words)]
+    out = " ".join(words)
+    return NAME_ALIAS.get(out, out)
+
+
+# short school names used by Polymarket US -> the names Kalshi uses (after norm)
+NAME_ALIAS = {"uml": "umass lowell", "uncw": "unc wilmington", "eiu": "eastern illinois", "usi": "southern indiana",
+              "mtsu": "middle tennessee", "sela": "southeastern louisiana", "ga tech": "georgia tech",
+              "nm state": "new mexico state", "ut martin": "tennessee martin", "nicholls": "nicholls state",
+              "uncg": "unc greensboro", "unca": "unc asheville", "siue": "siu edwardsville", "fiu": "florida international",
+              "fau": "florida atlantic", "utep": "ut el paso", "utsa": "ut san antonio", "ucf": "central florida",
+              "smu": "southern methodist", "lmu": "loyola marymount", "vcu": "virginia commonwealth",
+              "uab": "alabama birmingham", "umbc": "maryland baltimore county", "njit": "new jersey tech",
+              "fgcu": "florida gulf coast", "etsu": "east tennessee state", "wku": "western kentucky",
+              "nku": "northern kentucky", "liu": "long island", "ole miss": "mississippi", "pitt": "pittsburgh",
+              "uconn": "connecticut", "umass": "massachusetts", "csun": "cal state northridge",
+              "csuf": "cal state fullerton", "csub": "cal state bakersfield", "ucsb": "uc santa barbara"}
 
 
 def stake_plan(legs, leg_costs, budget=None):
@@ -274,6 +296,75 @@ def poly_is_live(m):
     start = parse_time(m.get("gameStartTime") or m.get("endDate"))
     bid = num(m.get("bestBid"))
     return bool(start and start <= datetime.now(timezone.utc) and 0.03 < bid < 0.97)
+
+
+# ---------------------------------------------------------------- fetch: Polymarket US
+def fetch_pmus_games(max_days):
+    """All open Polymarket US game-winner markets that started within LIVE_LOOKBACK_HOURS or start within max_days."""
+    now = datetime.now(timezone.utc)
+    lo, hi = now - timedelta(hours=LIVE_LOOKBACK_HOURS), now + timedelta(days=max_days + 1)
+    out, off = [], 0
+    while off < 20000:
+        d = get_json(f"{PMUS}/v1/markets", {"limit": 100, "offset": off, "active": "true", "closed": "false",
+                                            "marketTypes": "moneyline"})
+        ms = d.get("markets") or []
+        out.extend(ms)
+        off += 100
+        if len(ms) < 100:
+            break
+    keep = []
+    for m in out:
+        t = parse_time(m.get("gameStartTime"))
+        if t and lo <= t <= hi and m.get("status") == "MARKET_STATUS_OPEN":
+            keep.append(m)
+    return keep
+
+
+def pmus_cost(p, coef):
+    """Polymarket US taker fee = coefficient x p x (1-p) per contract (coefficient comes with each market)."""
+    return p + coef * p * (1 - p)
+
+
+def pmus_games(ms):
+    games = []
+    now = datetime.now(timezone.utc)
+    for m in ms:
+        mm = re.match(r"[a-z]+-([a-z0-9]+)-([a-z0-9]+)-([a-z0-9]+)-(\d{4}-\d{2}-\d{2})$", m.get("slug", ""))
+        if not mm:
+            continue
+        lg = PMUS_LEAGUE.get(mm.group(1), mm.group(1))
+        if lg not in KALSHI_SERIES:
+            continue
+        outs = json.loads(m.get("outcomes") or "[]")
+        sides = m.get("marketSides") or []
+        if len(outs) != 2 or len(sides) != 2:
+            continue
+        bid = num((m.get("bestBidQuote") or {}).get("value"))
+        ask = num((m.get("bestAskQuote") or {}).get("value"))
+        coef = num(m.get("feeCoefficient")) or 0.11
+        long_side = next((x for x in sides if x.get("long")), sides[0])
+        short_side = next((x for x in sides if x is not long_side), sides[1])
+        teams = []
+        for side, price, code in ((long_side, ask, mm.group(2)), (short_side, 1 - bid if ok_price(bid) else 0, mm.group(3))):
+            if not ok_price(price):
+                break
+            t = side.get("team") or {}
+            label = side.get("description") or t.get("name") or code
+            if lg == "cwbb":   # women's teams are named "Kent State W" etc.
+                t = {k: re.sub(r"\s*(\(W\)|W)$", "", v.strip()) if isinstance(v, str) else v for k, v in t.items()}
+            teams.append(team(t.get("abbreviation") or code,
+                              [label, t.get("name"), t.get("safeName"), t.get("alias")],
+                              pmus_cost(price, coef), f"'{label} to win' @{price:.3f}"))
+        if len(teams) != 2:
+            continue
+        start = parse_time(m.get("gameStartTime"))
+        games.append({"platform": PMUS_NAME, "league": lg,
+                      "date": datetime.strptime(mm.group(4), "%Y-%m-%d").date(),
+                      "title": m.get("question", ""), "days": days_until(m.get("gameStartTime")),
+                      "link": f"https://polymarket.us/sports/{mm.group(1)}/{m['slug'].split('-', 1)[1]}",
+                      "teams": teams,
+                      "live": bool(start and start <= now and 0.03 < bid < 0.97)})
+    return games
 
 
 def poly_prices(m):
@@ -740,7 +831,7 @@ def live_loop(minutes, notify_on, t0):
     while time.time() + LIVE_RESCAN_SECONDS + 20 < deadline:
         time.sleep(LIVE_RESCAN_SECONDS)
         try:
-            pg = poly_games(dedupe(fetch_poly_live() + fetch_poly(1, games_only=True)))
+            pg = pmus_games(fetch_pmus_games(1))
             live = sum(g["live"] for g in pg)
             if not live:
                 print("  No games in progress - stopping live mode.")
@@ -776,8 +867,12 @@ def main():
     kgm = fetch_kalshi_games(window)
     km = [] if a.games_only else [m for m in fetch_kalshi(window) if m["event_ticker"].split("-")[0] not in SERIES_LEAGUE]
     print(f"  Kalshi: {len(kgm)} game markets" + ("" if a.games_only else f" + {len(km)} other markets"))
-    pm = dedupe(fetch_poly_live() + fetch_poly(window, games_only=a.games_only))
-    print(f"  Polymarket: {len(pm)} markets")
+    pm = []
+    if USE_POLY_INTL and not a.games_only:
+        pm = dedupe(fetch_poly_live() + fetch_poly(window))
+        print(f"  Polymarket (international): {len(pm)} markets")
+    usm = fetch_pmus_games(window)
+    print(f"  Polymarket US: {len(usm)} game markets")
     cg = fetch_crypto(window) if USE_CRYPTO_GAMES else []
     if USE_CRYPTO_GAMES:
         print(f"  Crypto.com: {len(cg)} games")
@@ -785,12 +880,12 @@ def main():
     if a.novig:
         print(f"  Novig/ProphetX: {len(og)} game prices")
 
-    pg = poly_games(pm)
+    pg = pmus_games(usm)
     print(f"  Games in progress right now: {sum(g['live'] for g in pg)}")
     games = kalshi_games(kgm) + pg + cg + og
     rows = scan_games(games)
     if not a.games_only:
-        rows += scan_bundles(km) + scan_other(km, pm)
+        rows += scan_bundles(km) + (scan_other(km, pm) if pm else [])
     # longer markets tie up your money, so they must clear a higher bar
     rows = [r for r in rows if r["days_to_settle"] == "" or r["days_to_settle"] <= a.days
             or r["profit_pct"] >= LONG_MIN_PROFIT_PCT]
@@ -807,7 +902,7 @@ def main():
         print(f"\nSecond look in {CONFIRM_SECONDS}s...")
         time.sleep(CONFIRM_SECONDS)
         try:
-            pg = poly_games(dedupe(fetch_poly_live() + fetch_poly(window, games_only=True)))
+            pg = pmus_games(fetch_pmus_games(window))
             again = scan_games(kalshi_games(fetch_kalshi_games(window)) + pg + cg + og)
             again = [r for r in again if r["days_to_settle"] <= a.days or r["profit_pct"] >= LONG_MIN_PROFIT_PCT]
             show(again)
