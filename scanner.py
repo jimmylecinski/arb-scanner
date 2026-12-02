@@ -43,6 +43,7 @@ LONG_MAX_DAYS = 30            # markets settling within this many days...
 LONG_MIN_PROFIT_PCT = 5.0     # ...are reported only at this higher % (your money is tied up longer)
 LIVE_LOOKBACK_HOURS = 6       # treat games that started this many hours ago as possibly live
 LIVE_RESCAN_SECONDS = 30      # while games are live, rescan this often (--live-minutes)
+CONFIRM_SECONDS = 30          # a gap must still be there this long later before you're alerted
 STAKE_BUDGET = 10.0           # alerts say how to split this many dollars across the legs
 SUSPICIOUS_PCT = 15.0         # real arbs are small; above this is almost always a mismatch / stale price
 KALSHI_FEE_COEF = 0.07        # Kalshi taker fee = ceil(0.07 * contracts * P * (1-P)) to the cent
@@ -166,7 +167,7 @@ def stake_plan(legs, leg_costs, budget=None):
     return "\n".join(lines)
 
 
-def row(kind, name, legs, cost, payout, days, size, link, extra="", leg_costs=None):
+def row(kind, name, legs, cost, payout, days, size, link, extra="", leg_costs=None, links=None):
     """legs = list of (platform, what to buy), e.g. [("Kalshi/Robinhood", "YES Minnesota @0.30")]"""
     profit = payout - cost
     pct = profit / cost * 100
@@ -183,6 +184,7 @@ def row(kind, name, legs, cost, payout, days, size, link, extra="", leg_costs=No
         "size_available": size if size not in (None, 0) else "unknown",
         "link": link,
         "stakes": stake_plan(legs, leg_costs) if payout == 1.0 else "",
+        "buttons": links or [(legs[0][0], link)],
     }
 
 
@@ -282,6 +284,11 @@ def poly_prices(m):
     return a0, a1
 
 
+def kalshi_link(event_ticker):
+    """Opens the exact event in the Kalshi app/site (the middle part of the path can be anything)."""
+    return f"https://kalshi.com/markets/{event_ticker.split('-')[0].lower()}/m/{event_ticker.lower()}"
+
+
 def poly_link(m):
     ev = (m.get("events") or [{}])[0]
     return f"https://polymarket.com/event/{ev.get('slug') or m.get('slug', '')}"
@@ -369,7 +376,7 @@ def kalshi_games(kmarkets):
             games.append({"platform": KALSHI_NAME, "league": SERIES_LEAGUE[series], "date": date,
                           "title": " vs. ".join(m.get("yes_sub_title") or "?" for m in ms),
                           "days": days_until(game_day.isoformat()),
-                          "link": f"https://kalshi.com/markets/{series.lower()}", "teams": teams})
+                          "link": f"https://kalshi.com/markets/{series.lower()}/game/{et.lower()}", "teams": teams})
     return games
 
 
@@ -523,7 +530,8 @@ def scan_games(games):
                 legs = [(ga["platform"], ta["buy"]), (gb["platform"], tb["buy"])]
                 link = next((g["link"] for g in (ga, gb) if g["platform"] != KALSHI_NAME), ga["link"])
                 found.append(row("game", name, legs, cost, 1.0, days, size, link, note,
-                                 leg_costs=[ta["cost"], tb["cost"]]))
+                                 leg_costs=[ta["cost"], tb["cost"]],
+                                 links=[(ga["platform"], ga["link"]), (gb["platform"], gb["link"])]))
     return found
 
 
@@ -562,7 +570,7 @@ def scan_bundles(kmarkets):
             days = max((days_until(m.get("close_time")) or 0) for m in ms)
             found.append(row("bundle", ev.get("title", et), [(KALSHI_NAME, f"{strat} ({len(ms)} outcomes)")],
                              cost, payout, days, round(size) if size else None,
-                             f"https://kalshi.com/markets/{ev.get('series_ticker', '').lower()}"))
+                             kalshi_link(et)))
     return found
 
 
@@ -633,7 +641,8 @@ def scan_other(kmarkets, poly):
                 legs = [(KALSHI_NAME, f"{ks} @{kp:.2f}"), ("Polymarket", f"{ps} @{pp:.3f}")]
                 found.append(row("other", f"K: {title}  |  P: {p.get('question')}", legs, cost, 1.0, days,
                                  None, poly_link(p), f"title match {best_s:.2f} - compare rules",
-                                 leg_costs=[kalshi_cost(kp), poly_cost(pp)]))
+                                 leg_costs=[kalshi_cost(kp), poly_cost(pp)],
+                                 links=[(KALSHI_NAME, kalshi_link(m["event_ticker"])), ("Polymarket", poly_link(p))]))
     return found
 
 
@@ -652,11 +661,22 @@ def alert_text(r):
     return title, body
 
 
+PREV_KEYS = None   # arbs seen in the previous scan of this run (for the two-scan check)
+
+
+def button_label(platform):
+    return "Open " + platform.split("/")[0]
+
+
 def notify(rows):
+    """Send new arbs to your phone. Game arbs are only sent once they show up in two scans in a row
+    (CONFIRM_SECONDS apart), which filters out most one-site-lagging blips.
+    Returns how many new game arbs are waiting for that second look."""
+    global PREV_KEYS
     topic = os.environ.get("NTFY_TOPIC", "").strip()
     if not topic:
         print("  (NTFY_TOPIC not set - skipping phone alerts)")
-        return
+        return 0
     try:
         with open(STATE, encoding="utf-8") as f:
             seen = json.load(f)
@@ -665,20 +685,27 @@ def notify(rows):
     now = time.time()
     seen = {k: t for k, t in seen.items() if now - t < 6 * 3600}   # re-alert after 6 hours
     new = [r for r in rows if r["key"] not in seen and not r["verdict"].startswith("SUSPICIOUS")]
-    for r in new[:5]:
+    prev, PREV_KEYS = PREV_KEYS, {r["key"] for r in rows}
+    ready = [r for r in new if r["type"] != "game" or (prev is not None and r["key"] in prev)]
+    waiting = len(new) - len(ready)
+    for r in ready[:5]:
         title, body = alert_text(r)
+        buttons = "; ".join(f"view, {button_label(p)}, {u}" for p, u in r["buttons"][:3])
         req = urllib.request.Request(f"https://ntfy.sh/{topic}", data=body.encode("utf-8"), method="POST",
-                                     headers={"Title": title, "Tags": "moneybag", "Click": r["link"]})
+                                     headers={"Title": title, "Tags": "moneybag", "Click": r["buttons"][0][1],
+                                              "Actions": buttons})
         try:
             urllib.request.urlopen(req, timeout=15).read()
         except Exception as e:
             print(f"  alert failed: {e}")
-    for r in new:
+    for r in ready:
         seen[r["key"]] = now
     os.makedirs(os.path.dirname(STATE), exist_ok=True)
     with open(STATE, "w", encoding="utf-8") as f:
         json.dump(seen, f)
-    print(f"  Sent {min(len(new), 5)} new alert(s) to your phone.")
+    print(f"  Sent {min(len(ready), 5)} new alert(s) to your phone."
+          + (f" {waiting} more waiting for a second look." if waiting else ""))
+    return waiting
 
 
 def save(rows):
@@ -725,10 +752,9 @@ def live_loop(minutes, notify_on, t0):
         n += 1
         rows.sort(key=lambda r: (r["verdict"].startswith("SUSPICIOUS"), -r["profit_pct"]))
         print(f"  live scan {n} ({datetime.now(timezone.utc):%H:%M:%S} UTC, {live} live games): {len(rows)} arb(s)")
-        if rows:
-            show(rows)
-            if notify_on:
-                notify(rows)
+        show(rows)
+        if notify_on:
+            notify(rows)   # also when empty, so a gap must appear in two scans IN A ROW
     print(f"  Live mode finished after {n} rescans.")
 
 
@@ -774,10 +800,20 @@ def main():
     show(rows)
     if rows:
         print(f"\n  Saved -> {save(rows)}")
-        if a.notify:
-            notify(rows)
     else:
         print("  None right now. That's normal; arbs are rare and short-lived.")
+    if a.notify and notify(rows):
+        # new game arbs only get sent if they're still there a moment later
+        print(f"\nSecond look in {CONFIRM_SECONDS}s...")
+        time.sleep(CONFIRM_SECONDS)
+        try:
+            pg = poly_games(dedupe(fetch_poly_live() + fetch_poly(window, games_only=True)))
+            again = scan_games(kalshi_games(fetch_kalshi_games(window)) + pg + cg + og)
+            again = [r for r in again if r["days_to_settle"] <= a.days or r["profit_pct"] >= LONG_MIN_PROFIT_PCT]
+            show(again)
+            notify(again)
+        except Exception as e:
+            print(f"  second look failed: {e}")
     if a.live_minutes and not any(g["live"] for g in pg):
         print("\nNo games in progress - skipping live mode.")
     elif a.live_minutes:
